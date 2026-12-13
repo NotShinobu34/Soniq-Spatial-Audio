@@ -1,0 +1,189 @@
+import { useEffect, useMemo, useRef, type MutableRefObject } from 'react';
+import { useFrame } from '@react-three/fiber';
+import * as THREE from 'three';
+
+interface FerrofluidCoreProps {
+  themeMixTarget: number;
+  isPlaying: boolean;
+  bpm: number;
+  audioEnergyRef: MutableRefObject<number>;
+  scrollIntensityRef: MutableRefObject<number>;
+  reducedMotion: boolean;
+}
+
+const VERTEX_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform float uAudioEnergy;
+  uniform float uScrollIntensity;
+  uniform float uMotionScale;
+
+  varying vec3 vNormalWorld;
+  varying vec3 vViewDir;
+  varying float vDisplacement;
+
+  float acousticWave(vec3 p, float t, float energy, float scrollAmp) {
+    float amp = (0.045 + energy * 0.14 + scrollAmp * 0.085) * uMotionScale;
+    float w1 = sin(p.x * 3.8 + t * 2.1) * cos(p.y * 3.4 - t * 1.7);
+    float w2 = sin(p.z * 4.6 + t * 2.6) * sin(p.x * 2.9 + p.y * 2.4 + t * 1.4);
+    float w3 = cos(length(p.xy) * 5.5 - t * 3.2) * 0.55;
+    return (w1 * 0.5 + w2 * 0.35 + w3 * 0.35) * amp;
+  }
+
+  void main() {
+    vec3 pos = position;
+    vec3 nrm = normalize(normal);
+
+    float d = acousticWave(pos, uTime, uAudioEnergy, uScrollIntensity);
+    vec3 displaced = pos + nrm * d;
+
+    // Finite-difference normal perturbation for crisp liquid-chrome reflections
+    float eps = 0.04;
+    vec3 tangent = normalize(cross(nrm, abs(nrm.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 bitangent = normalize(cross(nrm, tangent));
+
+    float dT = acousticWave(pos + tangent * eps, uTime, uAudioEnergy, uScrollIntensity);
+    float dB = acousticWave(pos + bitangent * eps, uTime, uAudioEnergy, uScrollIntensity);
+
+    vec3 displacedT = (pos + tangent * eps) + nrm * dT;
+    vec3 displacedB = (pos + bitangent * eps) + nrm * dB;
+    vec3 perturbedNormal = normalize(cross(displacedT - displaced, displacedB - displaced));
+    vec3 blendedNormal = normalize(mix(nrm, perturbedNormal, 0.72));
+
+    vec4 worldPos = modelMatrix * vec4(displaced, 1.0);
+    vNormalWorld = normalize(mat3(modelMatrix) * blendedNormal);
+    vViewDir = normalize(cameraPosition - worldPos.xyz);
+    vDisplacement = d;
+
+    gl_Position = projectionMatrix * viewMatrix * worldPos;
+  }
+`;
+
+const FRAGMENT_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform float uThemeMix;
+  uniform float uAudioEnergy;
+  uniform float uSpatialActive;
+
+  varying vec3 vNormalWorld;
+  varying vec3 vViewDir;
+  varying float vDisplacement;
+
+  void main() {
+    vec3 N = normalize(vNormalWorld);
+    vec3 V = normalize(vViewDir);
+    vec3 R = reflect(-V, N);
+
+    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.8);
+
+    // Studio key & rim directional highlights
+    vec3 keyDir = normalize(vec3(0.65, 0.85, 0.7));
+    vec3 rimDirA = normalize(vec3(-0.85, 0.35, -0.5));
+    vec3 rimDirB = normalize(vec3(0.8, -0.55, -0.4));
+
+    float keySpec = pow(max(dot(R, keyDir), 0.0), 36.0);
+    float softSpec = pow(max(dot(N, keyDir), 0.0), 4.0);
+    float rimEmerald = pow(max(dot(N, rimDirA), 0.0), 2.2) * (0.55 + fresnel * 0.9);
+    float rimViolet = pow(max(dot(N, rimDirB), 0.0), 2.4) * (0.45 + fresnel * 0.85);
+
+    // Horizon studio reflection band for liquid-chrome feel
+    float horizon = smoothstep(-0.35, 0.55, R.y);
+
+    vec3 darkBase = mix(vec3(0.035, 0.04, 0.055), vec3(0.14, 0.16, 0.21), horizon);
+    vec3 lightBase = mix(vec3(0.58, 0.63, 0.72), vec3(0.95, 0.96, 0.99), horizon);
+    vec3 chromeBase = mix(darkBase, lightBase, uThemeMix);
+
+    vec3 emerald = vec3(0.063, 0.725, 0.506); // #10B981
+    vec3 violet = vec3(0.545, 0.361, 0.965);  // #8B5CF6
+
+    float crestGlow = smoothstep(0.015, 0.09, vDisplacement) * (0.4 + uAudioEnergy * 0.9);
+    vec3 color = chromeBase;
+    color += vec3(1.0) * keySpec * mix(0.9, 0.75, uThemeMix);
+    color += vec3(0.75, 0.82, 0.9) * softSpec * mix(0.18, 0.25, uThemeMix);
+    color += emerald * (rimEmerald * (0.7 + uAudioEnergy * 0.8) + crestGlow * 0.65);
+    color += violet * (rimViolet * (0.55 + uSpatialActive * 0.35));
+    color += mix(emerald, violet, 0.35) * fresnel * (0.35 + uAudioEnergy * 0.4);
+
+    gl_FragColor = vec4(color, 1.0);
+  }
+`;
+
+export function FerrofluidCore({
+  themeMixTarget,
+  isPlaying,
+  bpm,
+  audioEnergyRef,
+  scrollIntensityRef,
+  reducedMotion,
+}: FerrofluidCoreProps) {
+  const materialRef = useRef<THREE.ShaderMaterial>(null);
+  const meshRef = useRef<THREE.Mesh>(null);
+
+  const geometry = useMemo(() => new THREE.IcosahedronGeometry(0.72, 5), []);
+
+  const uniforms = useMemo(
+    () => ({
+      uTime: { value: 0 },
+      uAudioEnergy: { value: 0.1 },
+      uScrollIntensity: { value: 0 },
+      uThemeMix: { value: themeMixTarget },
+      uMotionScale: { value: reducedMotion ? 0.15 : 1.0 },
+      uSpatialActive: { value: 1.0 },
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+    };
+  }, [geometry]);
+
+  useFrame((_, rawDelta) => {
+    const dt = Math.min(rawDelta, 0.05);
+    const mat = materialRef.current;
+    if (!mat) return;
+
+    const speedBoost = isPlaying ? 1.0 + (bpm / 120) * 0.95 : 0.45;
+    if (!reducedMotion) {
+      mat.uniforms.uTime.value += dt * speedBoost;
+    }
+
+    mat.uniforms.uAudioEnergy.value = THREE.MathUtils.lerp(
+      mat.uniforms.uAudioEnergy.value,
+      audioEnergyRef.current,
+      0.16
+    );
+    mat.uniforms.uScrollIntensity.value = THREE.MathUtils.lerp(
+      mat.uniforms.uScrollIntensity.value,
+      scrollIntensityRef.current,
+      0.12
+    );
+    mat.uniforms.uThemeMix.value = THREE.MathUtils.lerp(
+      mat.uniforms.uThemeMix.value,
+      themeMixTarget,
+      0.08
+    );
+    mat.uniforms.uMotionScale.value = THREE.MathUtils.lerp(
+      mat.uniforms.uMotionScale.value,
+      reducedMotion ? 0.12 : 1.0,
+      0.1
+    );
+
+    if (meshRef.current && !reducedMotion) {
+      meshRef.current.rotation.y += dt * (isPlaying ? 0.65 : 0.18);
+      meshRef.current.rotation.x += dt * (isPlaying ? 0.25 : 0.08);
+    }
+  });
+
+  return (
+    <mesh ref={meshRef} geometry={geometry}>
+      <shaderMaterial
+        ref={materialRef}
+        vertexShader={VERTEX_SHADER}
+        fragmentShader={FRAGMENT_SHADER}
+        uniforms={uniforms}
+      />
+    </mesh>
+  );
+}

@@ -1,0 +1,214 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #070709;
+  --bg-surface: rgba(15, 15, 20, 0.65);
+  --bg-surface-elevated: rgba(22, 22, 30, 0.82);
+  --bg-pill: rgba(255, 255, 255, 0.06);
+  --bg-pill-hover: rgba(255, 255, 255, 0.11);
+  --text-primary: #f4f4f6;
+  --text-secondary: #9ca3af;
+  --text-muted: #6b7280;
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --accent-emerald: #10b981;
+  --accent-emerald-text: #34d399;
+  --accent-emerald-deep: #059669;
+  --accent-emerald-glow: rgba(16, 185, 129, 0.32);
+  --accent-violet: #8b5cf6;
+  --accent-violet-text: #a78bfa;
+  --shadow-card: 0 24px 60px -15px rgba(0, 0, 0, 0.72);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --spotlight-inner: rgba(16, 185, 129, 0.12);
+  --spotlight-border: rgba(16, 185, 129, 0.45);
+  --beam-line: rgba(16, 185, 129, 0.25);
+  --grid-dot: rgba(255, 255, 255, 0.06);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #f5f6f8;
+  --bg-surface: rgba(255, 255, 255, 0.78);
+  --bg-surface-elevated: rgba(255, 255, 255, 0.92);
+  --bg-pill: rgba(15, 23, 42, 0.05);
+  --bg-pill-hover: rgba(15, 23, 42, 0.09);
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --border-hairline: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --accent-emerald: #10b981;
+  --accent-emerald-text: #047857;
+  --accent-emerald-deep: #059669;
+  --accent-emerald-glow: rgba(16, 185, 129, 0.22);
+  --accent-violet: #8b5cf6;
+  --accent-violet-text: #6d28d9;
+  --shadow-card: 0 20px 50px -12px rgba(15, 23, 42, 0.09), 0 4px 14px -2px rgba(15, 23, 42, 0.04);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --spotlight-inner: rgba(16, 185, 129, 0.09);
+  --spotlight-border: rgba(16, 185, 129, 0.42);
+  --beam-line: rgba(5, 150, 105, 0.28);
+  --grid-dot: rgba(15, 23, 42, 0.07);
+}
+
+html {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  transition: background-color 350ms cubic-bezier(0.22, 1, 0.36, 1),
+              color 350ms cubic-bezier(0.22, 1, 0.36, 1);
+  overflow-x: clip;
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  background-color: transparent;
+  color: var(--text-primary);
+  overflow-x: clip;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Studio Glass Surface */
+.soniq-glass {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card), var(--glass-highlight);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  transition: background-color 350ms cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 250ms ease,
+              box-shadow 350ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.soniq-glass-elevated {
+  background-color: var(--bg-surface-elevated);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card), var(--glass-highlight);
+  backdrop-filter: blur(28px);
+  -webkit-backdrop-filter: blur(28px);
+  transition: background-color 350ms cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 250ms ease,
+              box-shadow 350ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Cursor-tracking radial spotlight border & inner sheen */
+.spotlight-card {
+  position: relative;
+  --mouse-x: -999px;
+  --mouse-y: -999px;
+  --spotlight-opacity: 0;
+}
+
+.spotlight-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: radial-gradient(
+    360px circle at var(--mouse-x) var(--mouse-y),
+    var(--spotlight-border),
+    transparent 65%
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: var(--spotlight-opacity);
+  transition: opacity 240ms ease;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.spotlight-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    420px circle at var(--mouse-x) var(--mouse-y),
+    var(--spotlight-inner),
+    transparent 70%
+  );
+  opacity: var(--spotlight-opacity);
+  transition: opacity 240ms ease;
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Signal beam pulse for Chapter 2 */
+@keyframes signalFlow {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(320%);
+    opacity: 0;
+  }
+}
+
+.signal-beam-dot {
+  animation: signalFlow 2.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* WebGL fallback slow rotation */
+@keyframes slowVinylSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.fallback-vinyl-spin {
+  animation: slowVinylSpin 18s linear infinite;
+}
+
+/* Accessible focus indicator */
+.focus-ring {
+  outline: none;
+}
+
+.focus-ring:focus-visible {
+  outline: 2px solid var(--accent-emerald);
+  outline-offset: 2px;
+}
+
+/* Reduced motion overrides */
+@media (prefers-reduced-motion: reduce) {
+  .signal-beam-dot,
+  .fallback-vinyl-spin {
+    animation: none !important;
+  }
+
+  .spotlight-card::before,
+  .spotlight-card::after {
+    transition: none;
+  }
+}

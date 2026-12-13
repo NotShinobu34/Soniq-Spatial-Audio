@@ -1,0 +1,346 @@
+import { useEffect, useMemo, useRef, type MutableRefObject } from 'react';
+import { useFrame, useThree } from '@react-three/fiber';
+import { MeshTransmissionMaterial } from '@react-three/drei';
+import * as THREE from 'three';
+import { FerrofluidCore } from './FerrofluidCore';
+import type { ScrollState, ThemeMode } from '../../types/soniq';
+
+interface SoniqVinylCoreProps {
+  theme: ThemeMode;
+  scrollStateRef: MutableRefObject<ScrollState>;
+  isPlaying: boolean;
+  bpm: number;
+  spatialEnabled: boolean;
+  audioEnergyRef: MutableRefObject<number>;
+  reducedMotion: boolean;
+}
+
+/**
+ * Generates a concentric vinyl micro-groove normal/bump canvas texture once.
+ */
+function createVinylGrooveTexture(): THREE.CanvasTexture {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+
+  if (ctx) {
+    const cx = size / 2;
+    const cy = size / 2;
+    ctx.fillStyle = '#8080ff';
+    ctx.fillRect(0, 0, size, size);
+
+    for (let r = 80; r < 252; r += 2) {
+      const wave = Math.sin(r * 0.9) * 38;
+      const shade = Math.round(128 + wave);
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgb(${shade}, ${shade}, 245)`;
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+    }
+  }
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.wrapS = THREE.ClampToEdgeWrapping;
+  texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+export function SoniqVinylCore({
+  theme,
+  scrollStateRef,
+  isPlaying,
+  bpm,
+  spatialEnabled,
+  audioEnergyRef,
+  reducedMotion,
+}: SoniqVinylCoreProps) {
+  const rootGroupRef = useRef<THREE.Group>(null);
+  const discSpinRef = useRef<THREE.Group>(null);
+  const spatialRingRef = useRef<THREE.Mesh>(null);
+  const scrollIntensityRef = useRef(0);
+  const pointerRef = useRef({ x: 0, y: 0 });
+  const lookAtTarget = useMemo(() => new THREE.Vector3(0, 0, 0), []);
+  const desiredGroupPos = useMemo(() => new THREE.Vector3(), []);
+  const desiredCamPos = useMemo(() => new THREE.Vector3(), []);
+
+  const { size, camera } = useThree();
+  const isCompact = size.width < 1024;
+  const themeMixTarget = theme === 'light' ? 1 : 0;
+
+  // Track pointer globally so canvas stays pointer-events-none
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      pointerRef.current.x = (e.clientX / window.innerWidth) * 2 - 1;
+      pointerRef.current.y = -(e.clientY / window.innerHeight) * 2 + 1;
+    };
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    return () => window.removeEventListener('pointermove', onPointerMove);
+  }, []);
+
+  // Procedural beveled vinyl disc geometry (annulus with inner spindle cutout)
+  const vinylGeometry = useMemo(() => {
+    const outerRadius = 2.12;
+    const innerRadius = 0.94;
+    const shape = new THREE.Shape();
+    shape.absarc(0, 0, outerRadius, 0, Math.PI * 2, false);
+
+    const hole = new THREE.Path();
+    hole.absarc(0, 0, innerRadius, 0, Math.PI * 2, true);
+    shape.holes.push(hole);
+
+    const geo = new THREE.ExtrudeGeometry(shape, {
+      depth: 0.055,
+      bevelEnabled: true,
+      bevelThickness: 0.018,
+      bevelSize: 0.018,
+      bevelSegments: 4,
+      curveSegments: 80,
+    });
+    geo.center();
+    return geo;
+  }, []);
+
+  const grooveNormalMap = useMemo(() => createVinylGrooveTexture(), []);
+
+  useEffect(() => {
+    return () => {
+      vinylGeometry.dispose();
+      grooveNormalMap.dispose();
+    };
+  }, [vinylGeometry, grooveNormalMap]);
+
+  useFrame((_, rawDelta) => {
+    const dt = Math.min(rawDelta, 0.05);
+    const group = rootGroupRef.current;
+    if (!group) return;
+
+    const p = THREE.MathUtils.clamp(scrollStateRef.current.progress, 0, 1);
+
+    // Chapter choreography keyframes across normalized scroll [0 -> 1]
+    // Ch1: 0.00-0.25 | Ch2: 0.25-0.50 | Ch3: 0.50-0.80 | Ch4: 0.80-1.00
+    let targetX = isCompact ? 0 : 1.62;
+    let targetY = isCompact ? 0.68 : 0.05;
+    let targetZ = isCompact ? -0.8 : 0;
+    let targetScale = isCompact ? 0.68 : 1.0;
+
+    let tiltX = 0.42;
+    let tiltY = -0.36;
+    let tiltZ = 0.12;
+
+    let camX = 0;
+    let camY = 0.12;
+    let camZ = isCompact ? 6.8 : 6.1;
+
+    let scrollWaveBoost = 0.12;
+
+    if (p < 0.25) {
+      // Transition Ch1 -> Ch2
+      const t = THREE.MathUtils.smoothstep(p, 0.08, 0.25);
+      targetX = THREE.MathUtils.lerp(isCompact ? 0 : 1.62, isCompact ? 0 : -1.58, t);
+      targetY = THREE.MathUtils.lerp(isCompact ? 0.68 : 0.05, isCompact ? 0.72 : -0.08, t);
+      targetZ = THREE.MathUtils.lerp(isCompact ? -0.8 : 0, isCompact ? -0.75 : 0.25, t);
+      targetScale = THREE.MathUtils.lerp(isCompact ? 0.68 : 1.0, isCompact ? 0.72 : 1.08, t);
+
+      tiltX = THREE.MathUtils.lerp(0.42, 0.96, t);
+      tiltY = THREE.MathUtils.lerp(-0.36, 0.54, t);
+      tiltZ = THREE.MathUtils.lerp(0.12, -0.22, t);
+
+      camX = THREE.MathUtils.lerp(0, -0.32, t);
+      camY = THREE.MathUtils.lerp(0.12, -0.24, t);
+      camZ = THREE.MathUtils.lerp(isCompact ? 6.8 : 6.1, isCompact ? 5.6 : 4.25, t);
+
+      scrollWaveBoost = THREE.MathUtils.lerp(0.12, 0.88, t);
+    } else if (p < 0.52) {
+      // Hold macro Ch2 -> glide to Ch3 ambient backdrop
+      const t = THREE.MathUtils.smoothstep(p, 0.36, 0.52);
+      targetX = THREE.MathUtils.lerp(isCompact ? 0 : -1.58, 0, t);
+      targetY = THREE.MathUtils.lerp(isCompact ? 0.72 : -0.08, isCompact ? 0.2 : 0.05, t);
+      targetZ = THREE.MathUtils.lerp(isCompact ? -0.75 : 0.25, -1.25, t);
+      targetScale = THREE.MathUtils.lerp(isCompact ? 0.72 : 1.08, isCompact ? 0.8 : 1.02, t);
+
+      tiltX = THREE.MathUtils.lerp(0.96, 0.24, t);
+      tiltY = THREE.MathUtils.lerp(0.54, 0.0, t);
+      tiltZ = THREE.MathUtils.lerp(-0.22, 0.0, t);
+
+      camX = THREE.MathUtils.lerp(-0.32, 0, t);
+      camY = THREE.MathUtils.lerp(-0.24, 0, t);
+      camZ = THREE.MathUtils.lerp(isCompact ? 5.6 : 4.25, isCompact ? 6.5 : 5.7, t);
+
+      scrollWaveBoost = THREE.MathUtils.lerp(0.88, isPlaying ? 0.95 : 0.25, t);
+    } else if (p < 0.8) {
+      // Hold Ch3 sandbox -> glide toward Ch4 bottom-center
+      const t = THREE.MathUtils.smoothstep(p, 0.68, 0.8);
+      targetX = 0;
+      targetY = THREE.MathUtils.lerp(isCompact ? 0.2 : 0.05, isCompact ? -1.1 : -1.35, t);
+      targetZ = THREE.MathUtils.lerp(-1.25, -0.55, t);
+      targetScale = THREE.MathUtils.lerp(isCompact ? 0.8 : 1.02, isCompact ? 0.76 : 0.96, t);
+
+      tiltX = THREE.MathUtils.lerp(0.24, 0.62, t);
+      tiltY = THREE.MathUtils.lerp(0.0, 0.14, t);
+      tiltZ = 0;
+
+      camX = 0;
+      camY = THREE.MathUtils.lerp(0, 0.28, t);
+      camZ = THREE.MathUtils.lerp(isCompact ? 6.5 : 5.7, isCompact ? 6.6 : 5.85, t);
+
+      scrollWaveBoost = THREE.MathUtils.lerp(isPlaying ? 0.95 : 0.25, 0.3, t);
+    } else {
+      // Chapter 4 settled bottom-center framing Bento grid
+      targetX = 0;
+      targetY = isCompact ? -1.1 : -1.35;
+      targetZ = -0.55;
+      targetScale = isCompact ? 0.76 : 0.96;
+
+      tiltX = 0.62;
+      tiltY = 0.14;
+      tiltZ = 0;
+
+      camX = 0;
+      camY = 0.28;
+      camZ = isCompact ? 6.6 : 5.85;
+      scrollWaveBoost = 0.3;
+    }
+
+    scrollIntensityRef.current = scrollWaveBoost;
+
+    // Mouse parallax (disabled under reduced motion)
+    const parallaxX = reducedMotion ? 0 : pointerRef.current.x * 0.18;
+    const parallaxY = reducedMotion ? 0 : pointerRef.current.y * 0.14;
+
+    desiredGroupPos.set(targetX + parallaxX * 0.45, targetY + parallaxY * 0.35, targetZ);
+    group.position.lerp(desiredGroupPos, 0.075);
+
+    const s = THREE.MathUtils.lerp(group.scale.x, targetScale, 0.08);
+    group.scale.setScalar(s);
+
+    group.rotation.x = THREE.MathUtils.lerp(group.rotation.x, tiltX - parallaxY * 0.35, 0.075);
+    group.rotation.y = THREE.MathUtils.lerp(group.rotation.y, tiltY + parallaxX * 0.42, 0.075);
+    group.rotation.z = THREE.MathUtils.lerp(group.rotation.z, tiltZ, 0.075);
+
+    desiredCamPos.set(camX + parallaxX * 0.22, camY + parallaxY * 0.18, camZ);
+    camera.position.lerp(desiredCamPos, 0.065);
+    lookAtTarget.set(
+      THREE.MathUtils.lerp(lookAtTarget.x, targetX * 0.2, 0.06),
+      THREE.MathUtils.lerp(lookAtTarget.y, targetY * 0.15, 0.06),
+      0
+    );
+    camera.lookAt(lookAtTarget);
+
+    // Disc rotation accelerates dynamically when playing
+    if (discSpinRef.current && !reducedMotion) {
+      const spinVelocity = isPlaying ? 0.24 * (bpm / 60) * 1.45 : 0.22;
+      discSpinRef.current.rotation.z -= dt * spinVelocity;
+    }
+
+    // Subtle spatial halo pulse
+    if (spatialRingRef.current) {
+      const targetRingScale = spatialEnabled
+        ? 1.0 + (isPlaying ? audioEnergyRef.current * 0.08 : 0.02)
+        : 0.92;
+      const rs = THREE.MathUtils.lerp(spatialRingRef.current.scale.x, targetRingScale, 0.12);
+      spatialRingRef.current.scale.setScalar(rs);
+      if (!reducedMotion && spatialEnabled) {
+        spatialRingRef.current.rotation.z += dt * 0.35;
+      }
+    }
+  });
+
+  const isLight = theme === 'light';
+
+  return (
+    <group ref={rootGroupRef}>
+      {/* Rotating Refractive Glass Vinyl Disc */}
+      <group ref={discSpinRef}>
+        <mesh geometry={vinylGeometry}>
+          <MeshTransmissionMaterial
+            backside={false}
+            samples={6}
+            resolution={512}
+            transmission={isLight ? 0.92 : 0.88}
+            roughness={isLight ? 0.14 : 0.18}
+            thickness={0.48}
+            ior={1.48}
+            chromaticAberration={0.045}
+            anisotropy={0.28}
+            distortion={0.12}
+            distortionScale={0.25}
+            temporalDistortion={reducedMotion ? 0 : 0.15}
+            clearcoat={1}
+            clearcoatRoughness={0.08}
+            normalMap={grooveNormalMap}
+            normalScale={new THREE.Vector2(0.32, 0.32)}
+            attenuationColor={isLight ? '#a7f3d0' : '#065f46'}
+            attenuationDistance={2.2}
+            color={isLight ? '#e8eef5' : '#cbd5e1'}
+          />
+        </mesh>
+
+        {/* Precision Outer Rim Ring */}
+        <mesh>
+          <torusGeometry args={[2.13, 0.012, 16, 120]} />
+          <meshStandardMaterial
+            color={isLight ? '#334155' : '#94a3b8'}
+            metalness={0.92}
+            roughness={0.18}
+          />
+        </mesh>
+
+        {/* Inner Spindle Collar (Emerald Accent) */}
+        <mesh>
+          <torusGeometry args={[0.93, 0.016, 16, 96]} />
+          <meshStandardMaterial
+            color="#10b981"
+            emissive="#10b981"
+            emissiveIntensity={isPlaying ? 1.15 : 0.45}
+            metalness={0.85}
+            roughness={0.15}
+          />
+        </mesh>
+
+        {/* Subtle Track Band Markers */}
+        <mesh position={[0, 0, 0.045]}>
+          <ringGeometry args={[1.38, 1.392, 96]} />
+          <meshBasicMaterial
+            color={isLight ? '#059669' : '#34d399'}
+            transparent
+            opacity={0.42}
+            side={THREE.DoubleSide}
+          />
+        </mesh>
+        <mesh position={[0, 0, -0.045]}>
+          <ringGeometry args={[1.68, 1.692, 96]} />
+          <meshBasicMaterial
+            color="#8b5cf6"
+            transparent
+            opacity={0.38}
+            side={THREE.DoubleSide}
+          />
+        </mesh>
+      </group>
+
+      {/* Spatial Orbit Field Ring */}
+      <mesh ref={spatialRingRef} rotation={[0.18, 0.12, 0]}>
+        <torusGeometry args={[2.46, 0.006, 12, 128]} />
+        <meshBasicMaterial
+          color={spatialEnabled ? '#10b981' : '#64748b'}
+          transparent
+          opacity={spatialEnabled ? (isLight ? 0.35 : 0.45) : 0.12}
+        />
+      </mesh>
+
+      {/* Inner GLSL Ferrofluid Acoustic Core */}
+      <FerrofluidCore
+        themeMixTarget={themeMixTarget}
+        isPlaying={isPlaying}
+        bpm={bpm}
+        audioEnergyRef={audioEnergyRef}
+        scrollIntensityRef={scrollIntensityRef}
+        reducedMotion={reducedMotion}
+      />
+    </group>
+  );
+}

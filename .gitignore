@@ -1,5 +1,16 @@
+# Dependencies
 node_modules/
-cookies.txt
+
+# Build output
+dist/
+dist-ssr/
+*.local
+
+# Environment files
 .env
+.env.*
+
+# Editor / OS
+.vscode/
 .DS_Store
-powershell.cmd
+Thumbs.db
