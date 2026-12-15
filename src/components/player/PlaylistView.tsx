@@ -27,11 +27,12 @@ interface PlaylistViewProps {
   playlistId: PlaylistId;
   playlists: Playlist[];
   allTracks: Track[];
+  trendingTracks: Track[];
   localTracks: Track[];
   moodPrompts: MoodPrompt[];
   selectedMoodId: MoodPromptId;
   libraryFilter: LibraryFilter;
-  activeTrackId: TrackId;
+  activeTrackId: TrackId | null;
   likedTrackIds: Set<TrackId>;
   isPlaying: boolean;
   reducedMotion: boolean;
@@ -48,6 +49,7 @@ export function PlaylistView({
   playlistId,
   playlists,
   allTracks,
+  trendingTracks,
   localTracks,
   moodPrompts,
   selectedMoodId,
@@ -82,13 +84,21 @@ export function PlaylistView({
       return allTracks.filter((t) => likedTrackIds.has(t.id));
     }
     if (activePlaylist) {
+      // Populate curated playlists with real Audius streams when available
+      if (trendingTracks.length > 0) {
+        const idx = playlists.findIndex((p) => p.id === activePlaylist.id);
+        const start = Math.max(0, idx) * 4;
+        const slice = trendingTracks.slice(start, start + 5);
+        if (slice.length > 0) return slice;
+        return trendingTracks.slice(0, 5);
+      }
       const map = new Map(allTracks.map((t) => [t.id, t]));
       return activePlaylist.trackIds
         .map((id) => map.get(id))
         .filter((t): t is Track => Boolean(t));
     }
     return allTracks;
-  }, [activePlaylist, allTracks, likedTrackIds, playlistId]);
+  }, [activePlaylist, allTracks, likedTrackIds, playlistId, playlists, trendingTracks]);
 
   const displayedTracks = useMemo(() => {
     if (!aiReorder) return baseTracks;

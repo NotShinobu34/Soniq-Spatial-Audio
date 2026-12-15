@@ -23,28 +23,13 @@ export const DEFAULT_EQ_SETTINGS: EqSettings = {
   brilliance14k: 0,
 };
 
-const DEFAULT_FALLBACK_CONFIG: Track['synthConfig'] = {
-  baseFreq: 174.61,
-  chordOffsets: [0, 3, 7, 10, 14],
-  pulseDivisor: 2,
-  filterCutoff: 1100,
-  waveform: 'triangle',
-  subWaveform: 'sine',
-  textureType: 'vinyl',
-};
-
 interface AudioDeck {
   id: 'A' | 'B';
   audioEl: HTMLAudioElement | null;
   gainNode: GainNode | null;
-  synthFilter: BiquadFilterNode | null;
   currentMediaUrl: string | null;
   preloadedUrl: string | null;
-  usingFallback: boolean;
-  stepTimer: number | null;
-  fallbackTimer: number | null;
   fadeStopTimer: number | null;
-  stepIndex: number;
   sessionId: number;
   track: Track | null;
 }
@@ -54,14 +39,9 @@ function createEmptyDeck(id: 'A' | 'B'): AudioDeck {
     id,
     audioEl: null,
     gainNode: null,
-    synthFilter: null,
     currentMediaUrl: null,
     preloadedUrl: null,
-    usingFallback: false,
-    stepTimer: null,
-    fallbackTimer: null,
     fadeStopTimer: null,
-    stepIndex: 0,
     sessionId: 0,
     track: null,
   };
@@ -70,6 +50,9 @@ function createEmptyDeck(id: 'A' | 'B'): AudioDeck {
 /**
  * Singleton Web Audio spatial, 5-band parametric EQ, dual-deck crossfade,
  * and FFT analysis engine for SONIQ.
+ *
+ * Strictly plays real HTMLAudioElement streams (with crossOrigin="anonymous")
+ * or user-imported local files. Contains zero procedural/synthetic audio generation.
  */
 export class SpatialAudioEngine {
   private static instance: SpatialAudioEngine | null = null;
@@ -85,12 +68,10 @@ export class SpatialAudioEngine {
   private eq14000: BiquadFilterNode | null = null;
   private delayNode: DelayNode | null = null;
   private delayFeedback: GainNode | null = null;
-  private noiseBuffer: AudioBuffer | null = null;
 
   private readonly deckA: AudioDeck = createEmptyDeck('A');
   private readonly deckB: AudioDeck = createEmptyDeck('B');
   private activeDeckId: 'A' | 'B' = 'A';
-  private readonly failedUrls = new Set<string>();
 
   private eqSettings: EqSettings = { ...DEFAULT_EQ_SETTINGS };
 
@@ -119,6 +100,7 @@ export class SpatialAudioEngine {
   private volume = 0.28;
   private onEndedCb: (() => void) | null = null;
   private onDurationCb: ((durationSec: number) => void) | null = null;
+  private onPlaybackErrorCb: ((track: Track | null) => void) | null = null;
 
   private constructor() {}
 
@@ -196,21 +178,11 @@ export class SpatialAudioEngine {
       const delayFeedback = ctx.createGain();
       delayFeedback.gain.value = this.spatialEnabled ? 0.34 : 0.06;
 
-      // Dual-deck buses -> panner -> 5-band EQ -> masterGain -> analyser -> destination
       const initDeckNodes = (deck: AudioDeck) => {
         const gainNode = ctx.createGain();
         gainNode.gain.value = 1.0;
-
-        const synthFilter = ctx.createBiquadFilter();
-        synthFilter.type = 'lowpass';
-        synthFilter.frequency.value = 1100;
-        synthFilter.Q.value = 1.1;
-
-        synthFilter.connect(gainNode);
         gainNode.connect(panner);
-
         deck.gainNode = gainNode;
-        deck.synthFilter = synthFilter;
       };
 
       initDeckNodes(this.deckA);
@@ -242,7 +214,6 @@ export class SpatialAudioEngine {
       this.eq14000 = eq14000;
       this.delayNode = delayNode;
       this.delayFeedback = delayFeedback;
-      this.noiseBuffer = this.createNoiseBuffer(ctx);
       this.computeBandBins(
         ctx.sampleRate,
         analyser.fftSize,
@@ -285,23 +256,13 @@ export class SpatialAudioEngine {
     );
   }
 
-  private createNoiseBuffer(ctx: AudioContext): AudioBuffer {
-    const length = ctx.sampleRate;
-    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
-    const channel = buffer.getChannelData(0);
-    for (let i = 0; i < length; i++) {
-      channel[i] = Math.random() * 2 - 1;
-    }
-    return buffer;
-  }
-
   private ensureDeckAudioElement(
     ctx: AudioContext,
     deck: AudioDeck
   ): HTMLAudioElement {
     if (!deck.audioEl) {
       const audio = new Audio();
-      // CRITICAL CORS RULE: crossOrigin set on element creation
+      // CRITICAL CORS RULE: crossOrigin set BEFORE src
       audio.crossOrigin = 'anonymous';
       audio.preload = 'auto';
       audio.loop = false;
@@ -313,15 +274,6 @@ export class SpatialAudioEngine {
         mediaSource.connect(this.panner);
       }
 
-      const clearFallbackTimer = () => {
-        if (deck.fallbackTimer !== null) {
-          window.clearTimeout(deck.fallbackTimer);
-          deck.fallbackTimer = null;
-        }
-      };
-
-      audio.addEventListener('canplay', clearFallbackTimer);
-      audio.addEventListener('playing', clearFallbackTimer);
       audio.addEventListener('loadedmetadata', () => {
         if (
           this.activeDeckId === deck.id &&
@@ -333,27 +285,20 @@ export class SpatialAudioEngine {
           this.onDurationCb(audio.duration);
         }
       });
+
       audio.addEventListener('ended', () => {
-        if (
-          this.isPlaying &&
-          this.activeDeckId === deck.id &&
-          !deck.usingFallback &&
-          this.onEndedCb
-        ) {
+        if (this.isPlaying && this.activeDeckId === deck.id && this.onEndedCb) {
           this.onEndedCb();
         }
       });
 
       audio.addEventListener('error', () => {
-        clearFallbackTimer();
-        const failedUrl = deck.currentMediaUrl;
-        if (!failedUrl || !this.isPlaying || this.activeDeckId !== deck.id) {
+        if (!deck.currentMediaUrl || !this.isPlaying || this.activeDeckId !== deck.id) {
           return;
         }
-        if (!failedUrl.startsWith('blob:')) {
-          this.failedUrls.add(failedUrl);
-        }
-        this.activateProceduralFallback(deck, deck.sessionId);
+        const failedTrack = deck.track;
+        this.stop();
+        this.onPlaybackErrorCb?.(failedTrack);
       });
 
       deck.audioEl = audio;
@@ -361,14 +306,28 @@ export class SpatialAudioEngine {
     return deck.audioEl;
   }
 
-  public start(track: Track): void {
-    this.isPlaying = true;
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+  public start(track: Track): boolean {
+    const url = track.audioUrl?.trim();
+    if (!url) {
+      this.stop();
+      this.onPlaybackErrorCb?.(track);
+      return false;
+    }
 
-    // Reuse standby deck if it already preloaded this exact URL
+    const isBlob = url.startsWith('blob:');
+    if (!isBlob && typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.stop();
+      this.onPlaybackErrorCb?.(track);
+      return false;
+    }
+
+    const ctx = this.ensureContext();
+    if (!ctx) return false;
+
+    this.isPlaying = true;
+
     const standby = this.getStandbyDeck();
-    if (track.audioUrl && standby.preloadedUrl === track.audioUrl) {
+    if (standby.preloadedUrl === url) {
       const previous = this.getActiveDeck();
       this.stopDeck(previous);
       this.activeDeckId = standby.id;
@@ -377,7 +336,12 @@ export class SpatialAudioEngine {
     }
 
     const deck = this.getActiveDeck();
-    this.stopDeck(deck);
+    const reusePreloaded = deck.preloadedUrl === url;
+    if (!reusePreloaded) {
+      this.stopDeck(deck);
+    } else {
+      this.clearDeckTimers(deck);
+    }
 
     if (deck.gainNode) {
       const now = ctx.currentTime;
@@ -385,21 +349,25 @@ export class SpatialAudioEngine {
       deck.gainNode.gain.setValueAtTime(1.0, now);
     }
 
-    this.startDeckPlayback(deck, track);
+    this.playDeckUrl(deck, track, url, reusePreloaded);
     this.startSpatialOrbit();
+    return true;
   }
 
   public preloadNext(track: Track): void {
     const ctx = this.ctx;
     if (!ctx) return;
     const url = track.audioUrl?.trim();
-    if (!url || this.failedUrls.has(url)) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false && !url.startsWith('blob:')) {
+    if (!url) return;
+    if (
+      !url.startsWith('blob:') &&
+      typeof navigator !== 'undefined' &&
+      navigator.onLine === false
+    ) {
       return;
     }
 
     const standby = this.getStandbyDeck();
-    // Don't interrupt an outgoing crossfade on standby
     if (standby.fadeStopTimer !== null || standby.preloadedUrl === url) return;
 
     this.stopDeck(standby);
@@ -415,16 +383,25 @@ export class SpatialAudioEngine {
    * Smoothly ramps down outgoing deck's GainNode over `crossfadeSec` while
    * fading in the incoming deck's GainNode with the next queue track.
    */
-  public crossfadeTo(nextTrack: Track, crossfadeSec = 3.0): void {
-    this.isPlaying = true;
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+  public crossfadeTo(nextTrack: Track, crossfadeSec = 3.0): boolean {
+    const url = nextTrack.audioUrl?.trim();
+    if (!url) return false;
+    if (
+      !url.startsWith('blob:') &&
+      typeof navigator !== 'undefined' &&
+      navigator.onLine === false
+    ) {
+      return false;
+    }
 
+    const ctx = this.ensureContext();
+    if (!ctx) return false;
+
+    this.isPlaying = true;
     const outgoing = this.getActiveDeck();
     const incoming = this.getStandbyDeck();
     const now = ctx.currentTime;
 
-    // Fade out outgoing deck over crossfadeSec
     if (outgoing.fadeStopTimer !== null) {
       window.clearTimeout(outgoing.fadeStopTimer);
       outgoing.fadeStopTimer = null;
@@ -444,12 +421,8 @@ export class SpatialAudioEngine {
       }
     }, crossfadeSec * 1000 + 80);
 
-    // Prepare incoming deck at 0.0001 and fade in to 1.0 over crossfadeSec
     this.activeDeckId = incoming.id;
-    const preloadedMatches =
-      Boolean(nextTrack.audioUrl) &&
-      incoming.preloadedUrl === nextTrack.audioUrl;
-
+    const preloadedMatches = incoming.preloadedUrl === url;
     if (!preloadedMatches) {
       this.stopDeck(incoming);
     } else {
@@ -462,14 +435,16 @@ export class SpatialAudioEngine {
       incoming.gainNode.gain.linearRampToValueAtTime(1.0, now + crossfadeSec);
     }
 
-    this.startDeckPlayback(incoming, nextTrack, preloadedMatches);
+    this.playDeckUrl(incoming, nextTrack, url, preloadedMatches);
     this.startSpatialOrbit();
+    return true;
   }
 
-  private startDeckPlayback(
+  private playDeckUrl(
     deck: AudioDeck,
     track: Track,
-    reusePreloaded = false
+    url: string,
+    reusePreloaded: boolean
   ): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -478,44 +453,7 @@ export class SpatialAudioEngine {
     deck.sessionId += 1;
     const sessionId = deck.sessionId;
 
-    if (deck.synthFilter) {
-      deck.synthFilter.frequency.setTargetAtTime(
-        track.synthConfig.filterCutoff,
-        ctx.currentTime,
-        0.18
-      );
-    }
-
-    const url = track.audioUrl?.trim();
-    if (url && !this.failedUrls.has(url)) {
-      this.tryPlayDeckUrl(deck, url, sessionId, reusePreloaded);
-      return;
-    }
-
-    this.activateProceduralFallback(deck, sessionId);
-  }
-
-  private tryPlayDeckUrl(
-    deck: AudioDeck,
-    url: string,
-    sessionId: number,
-    reusePreloaded = false
-  ): void {
-    const ctx = this.ctx;
-    if (!ctx) return;
-
-    const isBlob = url.startsWith('blob:');
-    if (
-      !isBlob &&
-      typeof navigator !== 'undefined' &&
-      navigator.onLine === false
-    ) {
-      this.activateProceduralFallback(deck, sessionId);
-      return;
-    }
-
     const audio = this.ensureDeckAudioElement(ctx, deck);
-    deck.usingFallback = false;
     deck.currentMediaUrl = url;
 
     if (!reusePreloaded || audio.src !== url) {
@@ -526,65 +464,16 @@ export class SpatialAudioEngine {
     deck.preloadedUrl = null;
     audio.currentTime = 0;
 
-    if (!isBlob) {
-      deck.fallbackTimer = window.setTimeout(() => {
-        if (
-          deck.sessionId === sessionId &&
-          this.isPlaying &&
-          this.activeDeckId === deck.id &&
-          !deck.usingFallback &&
-          audio.readyState < 2
-        ) {
-          this.failedUrls.add(url);
-          this.activateProceduralFallback(deck, sessionId);
-        }
-      }, 6500);
-    }
-
     const playPromise = audio.play();
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch((err: unknown) => {
         if (deck.sessionId !== sessionId || !this.isPlaying) return;
         const name = err instanceof Error ? err.name : '';
         if (name === 'AbortError') return;
-        if (!isBlob) {
-          this.failedUrls.add(url);
-        }
-        this.activateProceduralFallback(deck, sessionId);
+        this.stop();
+        this.onPlaybackErrorCb?.(track);
       });
     }
-  }
-
-  private activateProceduralFallback(deck: AudioDeck, sessionId: number): void {
-    if (deck.sessionId !== sessionId || !this.isPlaying) return;
-    if (deck.usingFallback && deck.stepTimer !== null) return;
-
-    this.clearDeckTimers(deck);
-    this.stopDeckMedia(deck);
-    deck.usingFallback = true;
-
-    const track = deck.track;
-    const bpm = track?.bpm ?? 88;
-    const synthConfig = track?.synthConfig ?? DEFAULT_FALLBACK_CONFIG;
-
-    if (this.ctx && deck.synthFilter) {
-      deck.synthFilter.frequency.setTargetAtTime(
-        synthConfig.filterCutoff,
-        this.ctx.currentTime,
-        0.16
-      );
-    }
-
-    const divisor = Math.max(2, synthConfig.pulseDivisor);
-    const stepMs = (60 / bpm / divisor) * 1000;
-
-    this.triggerSynthStep(deck, synthConfig);
-    deck.stepTimer = window.setInterval(() => {
-      if (this.isPlaying && deck.sessionId === sessionId) {
-        const currentCfg = deck.track?.synthConfig ?? synthConfig;
-        this.triggerSynthStep(deck, currentCfg);
-      }
-    }, stepMs);
   }
 
   public stop(): void {
@@ -600,8 +489,8 @@ export class SpatialAudioEngine {
 
   private stopDeck(deck: AudioDeck): void {
     deck.sessionId += 1;
-    deck.usingFallback = false;
     deck.preloadedUrl = null;
+    deck.track = null;
     this.clearDeckTimers(deck);
     this.stopDeckMedia(deck);
   }
@@ -615,14 +504,6 @@ export class SpatialAudioEngine {
   }
 
   private clearDeckTimers(deck: AudioDeck): void {
-    if (deck.stepTimer !== null) {
-      window.clearInterval(deck.stepTimer);
-      deck.stepTimer = null;
-    }
-    if (deck.fallbackTimer !== null) {
-      window.clearTimeout(deck.fallbackTimer);
-      deck.fallbackTimer = null;
-    }
     if (deck.fadeStopTimer !== null) {
       window.clearTimeout(deck.fadeStopTimer);
       deck.fadeStopTimer = null;
@@ -634,7 +515,6 @@ export class SpatialAudioEngine {
     if (
       deck.audioEl &&
       deck.currentMediaUrl &&
-      !deck.usingFallback &&
       Number.isFinite(deck.audioEl.duration)
     ) {
       deck.audioEl.currentTime = Math.max(
@@ -707,14 +587,9 @@ export class SpatialAudioEngine {
     this.eq14000?.gain.setTargetAtTime(this.eqSettings.brilliance14k, now, 0.05);
   }
 
-  public getIsUsingFallback(): boolean {
-    return this.getActiveDeck().usingFallback;
-  }
-
   public getPlaybackTimeSec(): number | null {
     const deck = this.getActiveDeck();
     if (
-      !deck.usingFallback &&
       deck.audioEl &&
       deck.currentMediaUrl &&
       !deck.audioEl.paused &&
@@ -733,6 +608,10 @@ export class SpatialAudioEngine {
     this.onDurationCb = cb;
   }
 
+  public setOnPlaybackError(cb: ((track: Track | null) => void) | null): void {
+    this.onPlaybackErrorCb = cb;
+  }
+
   /**
    * Refreshes and returns the shared Uint8Array FFT bin buffer (zero allocations).
    */
@@ -741,6 +620,7 @@ export class SpatialAudioEngine {
       this.analyser &&
       this.ctx &&
       this.ctx.state === 'running' &&
+      this.isPlaying &&
       !this.isMuted
     ) {
       this.analyser.getByteFrequencyData(this.dataArray);
@@ -761,6 +641,7 @@ export class SpatialAudioEngine {
       !this.analyser ||
       !this.ctx ||
       this.ctx.state !== 'running' ||
+      !this.isPlaying ||
       this.isMuted
     ) {
       this.bands.bass = 0;
@@ -815,134 +696,6 @@ export class SpatialAudioEngine {
     );
 
     return this.bands;
-  }
-
-  private triggerSynthStep(
-    deck: AudioDeck,
-    config: Track['synthConfig']
-  ): void {
-    const ctx = this.ctx;
-    const filter = deck.synthFilter;
-    const deckGain = deck.gainNode;
-    if (!ctx || !filter || !deckGain || ctx.state !== 'running') return;
-
-    const now = ctx.currentTime;
-    const { baseFreq, chordOffsets, waveform, subWaveform, textureType } =
-      config;
-    const step = deck.stepIndex;
-
-    if (step % 4 === 0) {
-      const chordSpan = Math.min(3, chordOffsets.length);
-      for (let i = 0; i < chordSpan; i++) {
-        const semitone = chordOffsets[(step / 4 + i) % chordOffsets.length];
-        const freq = baseFreq * Math.pow(2, semitone / 12);
-
-        const padOsc = ctx.createOscillator();
-        const padGain = ctx.createGain();
-        padOsc.type = waveform;
-        padOsc.frequency.setValueAtTime(freq, now);
-        padOsc.detune.setValueAtTime((i - 1) * 4.5, now);
-
-        padGain.gain.setValueAtTime(0.0001, now);
-        padGain.gain.exponentialRampToValueAtTime(0.075, now + 0.14);
-        padGain.gain.exponentialRampToValueAtTime(0.0001, now + 1.25);
-
-        padOsc.connect(padGain);
-        padGain.connect(filter);
-        padOsc.start(now);
-        padOsc.stop(now + 1.3);
-      }
-    }
-
-    const melodySemitone = chordOffsets[step % chordOffsets.length];
-    const melodyFreq =
-      baseFreq *
-      Math.pow(2, melodySemitone / 12) *
-      (textureType === 'arp' ? 1.5 : 1.0);
-
-    const leadOsc = ctx.createOscillator();
-    const leadGain = ctx.createGain();
-    leadOsc.type = waveform;
-    leadOsc.frequency.setValueAtTime(melodyFreq, now);
-
-    const attack = textureType === 'arp' ? 0.018 : 0.07;
-    const release = textureType === 'arp' ? 0.32 : 0.78;
-    leadGain.gain.setValueAtTime(0.0001, now);
-    leadGain.gain.exponentialRampToValueAtTime(0.14, now + attack);
-    leadGain.gain.exponentialRampToValueAtTime(0.0001, now + attack + release);
-
-    leadOsc.connect(leadGain);
-    leadGain.connect(filter);
-    leadOsc.start(now);
-    leadOsc.stop(now + attack + release + 0.05);
-
-    if (step % 2 === 0) {
-      const octaveMul = step % 8 === 0 ? 0.375 : 0.5;
-      const subFreq = Math.max(44, Math.min(96, baseFreq * octaveMul));
-
-      const subOsc = ctx.createOscillator();
-      const subGain = ctx.createGain();
-      subOsc.type = subWaveform;
-      subOsc.frequency.setValueAtTime(subFreq, now);
-
-      subGain.gain.setValueAtTime(0.0001, now);
-      subGain.gain.exponentialRampToValueAtTime(0.24, now + 0.035);
-      subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.56);
-
-      subOsc.connect(subGain);
-      subGain.connect(deckGain);
-      subOsc.start(now);
-      subOsc.stop(now + 0.62);
-
-      if (step % 4 === 0) {
-        const kickOsc = ctx.createOscillator();
-        const kickGain = ctx.createGain();
-        kickOsc.type = 'sine';
-        kickOsc.frequency.setValueAtTime(118, now);
-        kickOsc.frequency.exponentialRampToValueAtTime(48, now + 0.11);
-
-        kickGain.gain.setValueAtTime(0.0001, now);
-        kickGain.gain.exponentialRampToValueAtTime(0.32, now + 0.012);
-        kickGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
-
-        kickOsc.connect(kickGain);
-        kickGain.connect(deckGain);
-        kickOsc.start(now);
-        kickOsc.stop(now + 0.28);
-      }
-    }
-
-    const shouldPlayHat =
-      step % 2 === 1 || (textureType === 'arp' && step % 4 === 2);
-    if (shouldPlayHat && this.noiseBuffer) {
-      const noiseSrc = ctx.createBufferSource();
-      noiseSrc.buffer = this.noiseBuffer;
-
-      const hatFilter = ctx.createBiquadFilter();
-      hatFilter.type = 'highpass';
-      hatFilter.frequency.setValueAtTime(
-        textureType === 'rain' ? 5400 : 6800,
-        now
-      );
-      hatFilter.Q.setValueAtTime(1.2, now);
-
-      const hatGain = ctx.createGain();
-      const hatPeak = textureType === 'arp' ? 0.09 : 0.06;
-      const hatDecay = textureType === 'rain' ? 0.085 : 0.055;
-      hatGain.gain.setValueAtTime(0.0001, now);
-      hatGain.gain.exponentialRampToValueAtTime(hatPeak, now + 0.005);
-      hatGain.gain.exponentialRampToValueAtTime(0.0001, now + hatDecay);
-
-      noiseSrc.connect(hatFilter);
-      hatFilter.connect(hatGain);
-      hatGain.connect(deckGain);
-
-      const offset = Math.random() * 0.5;
-      noiseSrc.start(now, offset, hatDecay + 0.02);
-      noiseSrc.stop(now + hatDecay + 0.02);
-    }
-
-    deck.stepIndex += 1;
   }
 
   private startSpatialOrbit(): void {

@@ -22,7 +22,8 @@ import { EqDrawer } from './EqDrawer';
 import { TrackArtwork } from './TrackArtwork';
 
 interface NowPlayingBarProps {
-  activeTrack: Track;
+  activeTrack: Track | null;
+  canPlay: boolean;
   isPlaying: boolean;
   currentTimeSec: number;
   isLiked: boolean;
@@ -62,6 +63,7 @@ export function formatTimeShort(sec: number): string {
 
 export function NowPlayingBar({
   activeTrack,
+  canPlay,
   isPlaying,
   currentTimeSec,
   isLiked,
@@ -91,10 +93,11 @@ export function NowPlayingBar({
   onChangeVolume,
   onToggleMute,
 }: NowPlayingBarProps) {
-  const progressPct = Math.min(
-    100,
-    Math.max(0, (currentTimeSec / Math.max(1, activeTrack.durationSec)) * 100)
-  );
+  const durationSec = activeTrack?.durationSec ?? 0;
+  const progressPct =
+    activeTrack && durationSec > 0
+      ? Math.min(100, Math.max(0, (currentTimeSec / durationSec) * 100))
+      : 0;
   const effectiveVolume = isMuted ? 0 : volume;
 
   const repeatLabel =
@@ -124,43 +127,55 @@ export function NowPlayingBar({
         {/* Left: Active Track Cover + Metadata + Like Toggle */}
         <div className="md:col-span-4 flex items-center gap-3 min-w-0">
           <TrackArtwork
-            gradient={activeTrack.coverGradient}
-            artworkUrl={activeTrack.artworkUrl}
-            title={activeTrack.title}
+            gradient={
+              activeTrack?.coverGradient ??
+              'linear-gradient(135deg, #064e3b 0%, #10b981 48%, #312e81 100%)'
+            }
+            artworkUrl={activeTrack?.artworkUrl}
+            title={activeTrack?.title ?? 'No track selected'}
             size="sm"
-            isActive
+            isActive={Boolean(activeTrack)}
             isPlaying={isPlaying}
           />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 min-w-0">
               <span className="font-display font-semibold text-sm truncate">
-                {activeTrack.title}
+                {activeTrack?.title ?? 'No Track Selected'}
               </span>
-              <span
-                className="hidden xl:inline-block font-mono-tabular text-[10px] uppercase px-1.5 py-0.5 rounded border shrink-0"
-                style={{
-                  borderColor: 'var(--accent-dynamic)',
-                  color: 'var(--accent-dynamic)',
-                  backgroundColor: 'var(--accent-dynamic-glow)',
-                }}
-              >
-                24-BIT
-              </span>
+              {activeTrack && (
+                <span
+                  className="hidden xl:inline-block font-mono-tabular text-[10px] uppercase px-1.5 py-0.5 rounded border shrink-0"
+                  style={{
+                    borderColor: 'var(--accent-dynamic)',
+                    color: 'var(--accent-dynamic)',
+                    backgroundColor: 'var(--accent-dynamic-glow)',
+                  }}
+                >
+                  {activeTrack.source === 'local' ? 'LOCAL' : 'AUDIUS'}
+                </span>
+              )}
             </div>
             <div
               className="text-xs truncate"
               style={{ color: 'var(--text-secondary)' }}
             >
-              {activeTrack.artist}
+              {activeTrack?.artist ?? 'Select a stream or import local audio'}
             </div>
           </div>
 
           <button
             type="button"
+            disabled={!activeTrack}
             onClick={onToggleLike}
             aria-pressed={isLiked}
-            aria-label={isLiked ? `Unlike ${activeTrack.title}` : `Like ${activeTrack.title}`}
-            className="focus-ring size-11 rounded-full flex items-center justify-center transition-transform active:scale-90 cursor-pointer shrink-0"
+            aria-label={
+              activeTrack
+                ? isLiked
+                  ? `Unlike ${activeTrack.title}`
+                  : `Like ${activeTrack.title}`
+                : 'Like track'
+            }
+            className="focus-ring size-11 rounded-full flex items-center justify-center transition-transform active:scale-90 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
             style={{
               color: isLiked ? 'var(--accent-dynamic)' : 'var(--text-secondary)',
             }}
@@ -191,9 +206,10 @@ export function NowPlayingBar({
 
             <button
               type="button"
+              disabled={!activeTrack}
               onClick={() => onStepTrack(-1)}
               aria-label="Previous track"
-              className="focus-ring size-10 rounded-full flex items-center justify-center transition-colors cursor-pointer"
+              className="focus-ring size-10 rounded-full flex items-center justify-center transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               style={{ color: 'var(--text-primary)' }}
             >
               <SkipBack className="size-4 fill-current" aria-hidden="true" />
@@ -201,9 +217,10 @@ export function NowPlayingBar({
 
             <button
               type="button"
+              disabled={!canPlay}
               onClick={onTogglePlay}
               aria-label={isPlaying ? 'Pause' : 'Play'}
-              className="focus-ring size-11 rounded-full text-white flex items-center justify-center transition-transform active:scale-95 cursor-pointer"
+              className="focus-ring size-11 rounded-full text-white flex items-center justify-center transition-transform active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
               style={{
                 background:
                   'linear-gradient(135deg, var(--accent-dynamic) 0%, var(--accent-dynamic-secondary) 100%)',
@@ -222,9 +239,10 @@ export function NowPlayingBar({
 
             <button
               type="button"
+              disabled={!activeTrack}
               onClick={() => onStepTrack(1)}
               aria-label="Next track"
-              className="focus-ring size-10 rounded-full flex items-center justify-center transition-colors cursor-pointer"
+              className="focus-ring size-10 rounded-full flex items-center justify-center transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               style={{ color: 'var(--text-primary)' }}
             >
               <SkipForward className="size-4 fill-current" aria-hidden="true" />
@@ -258,17 +276,20 @@ export function NowPlayingBar({
               className="font-mono-tabular text-[11px] w-9 text-right shrink-0"
               style={{ color: 'var(--text-muted)' }}
             >
-              {formatTimeShort(currentTimeSec)}
+              {formatTimeShort(activeTrack ? currentTimeSec : 0)}
             </span>
             <input
               type="range"
+              disabled={!activeTrack}
               min={0}
-              max={activeTrack.durationSec}
-              value={Math.floor(currentTimeSec)}
+              max={Math.max(1, durationSec)}
+              value={activeTrack ? Math.floor(currentTimeSec) : 0}
               onChange={(e) => onScrub(Number(e.target.value))}
               aria-label="Seek track progress"
-              aria-valuetext={`${formatTimeShort(currentTimeSec)} of ${formatTimeShort(activeTrack.durationSec)}`}
-              className="focus-ring soniq-range flex-1 min-w-0"
+              aria-valuetext={`${formatTimeShort(
+                activeTrack ? currentTimeSec : 0
+              )} of ${formatTimeShort(durationSec)}`}
+              className="focus-ring soniq-range flex-1 min-w-0 disabled:opacity-40 disabled:cursor-not-allowed"
               style={{
                 background: `linear-gradient(90deg, var(--accent-dynamic) ${progressPct}%, var(--border-strong) ${progressPct}%)`,
               }}
@@ -277,7 +298,7 @@ export function NowPlayingBar({
               className="font-mono-tabular text-[11px] w-9 shrink-0"
               style={{ color: 'var(--text-muted)' }}
             >
-              {formatTimeShort(activeTrack.durationSec)}
+              {formatTimeShort(durationSec)}
             </span>
           </div>
         </div>

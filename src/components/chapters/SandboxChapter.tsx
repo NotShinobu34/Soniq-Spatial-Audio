@@ -20,7 +20,8 @@ import { SpotlightCard } from '../ui/SpotlightCard';
 
 interface SandboxChapterProps {
   tracks: Track[];
-  activeTrack: Track;
+  activeTrack: Track | null;
+  canPlay: boolean;
   isPlaying: boolean;
   currentTimeSec: number;
   spatialEnabled: boolean;
@@ -56,6 +57,7 @@ const BAR_BIN_INDICES = Array.from({ length: BAR_COUNT }, (_, i) =>
 export function SandboxChapter({
   tracks,
   activeTrack,
+  canPlay,
   isPlaying,
   currentTimeSec,
   spatialEnabled,
@@ -133,10 +135,10 @@ export function SandboxChapter({
     }
   };
 
-  const progressPct = Math.min(
-    100,
-    Math.max(0, (currentTimeSec / activeTrack.durationSec) * 100)
-  );
+  const displayTrack = activeTrack ?? tracks[0];
+  const progressPct = activeTrack
+    ? Math.min(100, Math.max(0, (currentTimeSec / activeTrack.durationSec) * 100))
+    : 0;
 
   return (
     <section
@@ -192,7 +194,7 @@ export function SandboxChapter({
                         color: 'var(--accent-emerald-text)',
                       }}
                     >
-                      {activeTrack.bitrate}
+                      {displayTrack.bitrate}
                     </span>
                     <span
                       className="font-mono-tabular text-[11px] uppercase px-2.5 py-0.5 rounded-full border"
@@ -202,18 +204,20 @@ export function SandboxChapter({
                         color: 'var(--text-secondary)',
                       }}
                     >
-                      {activeTrack.bpm} BPM · {activeTrack.keySignature}
+                      {displayTrack.bpm} BPM · {displayTrack.keySignature}
                     </span>
                   </div>
 
                   <h3 className="font-display font-bold text-2xl sm:text-3xl tracking-tight truncate">
-                    {activeTrack.title}
+                    {activeTrack ? activeTrack.title : 'Ready to Stream'}
                   </h3>
                   <p
                     className="text-sm"
                     style={{ color: 'var(--text-secondary)' }}
                   >
-                    {activeTrack.artist} · {activeTrack.spatialProfile}
+                    {activeTrack
+                      ? `${activeTrack.artist} · ${activeTrack.spatialProfile}`
+                      : 'Select a live stream or open the Web Player'}
                   </p>
                 </div>
 
@@ -328,13 +332,16 @@ export function SandboxChapter({
                 <div className="relative flex items-center">
                   <input
                     type="range"
+                    disabled={!activeTrack}
                     min={0}
-                    max={activeTrack.durationSec}
-                    value={Math.floor(currentTimeSec)}
+                    max={displayTrack.durationSec}
+                    value={activeTrack ? Math.floor(currentTimeSec) : 0}
                     onChange={(e) => onScrub(Number(e.target.value))}
                     aria-label="Seek track timeline"
-                    aria-valuetext={`${formatTimecode(currentTimeSec)} of ${formatTimecode(activeTrack.durationSec)}`}
-                    className="focus-ring soniq-range w-full"
+                    aria-valuetext={`${formatTimecode(
+                      activeTrack ? currentTimeSec : 0
+                    )} of ${formatTimecode(displayTrack.durationSec)}`}
+                    className="focus-ring soniq-range w-full disabled:opacity-45 disabled:cursor-not-allowed"
                     style={{
                       background: `linear-gradient(90deg, var(--accent-emerald) ${progressPct}%, var(--border-strong) ${progressPct}%)`,
                       accentColor: 'var(--accent-emerald)',
@@ -345,9 +352,9 @@ export function SandboxChapter({
                   className="flex items-center justify-between font-mono-tabular text-xs"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  <span>{formatTimecode(currentTimeSec)}</span>
-                  <span>{activeTrack.moodLabel}</span>
-                  <span>{formatTimecode(activeTrack.durationSec)}</span>
+                  <span>{formatTimecode(activeTrack ? currentTimeSec : 0)}</span>
+                  <span>{displayTrack.moodLabel}</span>
+                  <span>{formatTimecode(displayTrack.durationSec)}</span>
                 </div>
               </div>
 
@@ -369,9 +376,10 @@ export function SandboxChapter({
 
                   <button
                     type="button"
+                    disabled={!canPlay}
                     onClick={onTogglePlay}
                     aria-label={isPlaying ? 'Pause playback' : 'Start playback'}
-                    className="focus-ring h-12 min-w-[164px] px-6 rounded-full text-sm font-semibold text-white inline-flex items-center justify-center gap-2.5 transition-transform duration-150 active:scale-95 cursor-pointer"
+                    className="focus-ring h-12 min-w-[164px] px-6 rounded-full text-sm font-semibold text-white inline-flex items-center justify-center gap-2.5 transition-transform duration-150 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                     style={{
                       background:
                         'linear-gradient(135deg, var(--accent-emerald) 0%, var(--accent-emerald-deep) 100%)',
@@ -417,7 +425,7 @@ export function SandboxChapter({
                     style={{ color: 'var(--accent-violet-text)' }}
                     aria-hidden="true"
                   />
-                  <span>AI Match {activeTrack.moodAffinity[selectedMoodId]}%</span>
+                  <span>AI Match {displayTrack.moodAffinity[selectedMoodId]}%</span>
                 </div>
               </div>
             </div>
@@ -533,7 +541,7 @@ export function SandboxChapter({
 
                 <div className="space-y-2">
                   {tracks.map((track, idx) => {
-                    const isActive = track.id === activeTrack.id;
+                    const isActive = track.id === activeTrack?.id;
                     const affinity = track.moodAffinity[selectedMoodId];
 
                     return (

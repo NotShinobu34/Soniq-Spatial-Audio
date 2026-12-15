@@ -15,7 +15,7 @@ interface HomeViewProps {
   isLoadingTrending: boolean;
   playlists: Playlist[];
   moodPrompts: MoodPrompt[];
-  activeTrackId: TrackId;
+  activeTrackId: TrackId | null;
   selectedMoodId: MoodPromptId;
   isPlaying: boolean;
   onPlayTrack: (trackId: TrackId, queueIds?: TrackId[]) => void;
@@ -46,8 +46,16 @@ export function HomeView({
   onSelectMoodMix,
 }: HomeViewProps) {
   const greeting = getTimeGreeting();
-  const jumpBackTracks = (trendingTracks.length >= 6 ? trendingTracks : tracks).slice(0, 6);
-  const jumpBackQueue = jumpBackTracks.map((t) => t.id);
+  const jumpBackTracks = (
+    trendingTracks.length >= 6
+      ? trendingTracks
+      : trendingTracks.length > 0
+      ? [...trendingTracks, ...tracks]
+      : tracks
+  ).slice(0, 6);
+  const jumpBackQueue = jumpBackTracks
+    .filter((t) => Boolean(t.audioUrl))
+    .map((t) => t.id);
   const trendingShelf = trendingTracks.slice(6, 16);
 
   return (
@@ -93,7 +101,10 @@ export function HomeView({
                   if (isCurrent) {
                     onTogglePlay();
                   } else {
-                    onPlayTrack(track.id, jumpBackQueue);
+                    onPlayTrack(
+                      track.id,
+                      jumpBackQueue.length > 0 ? jumpBackQueue : [track.id]
+                    );
                   }
                 }}
                 aria-label={`${showPause ? 'Pause' : 'Play'} ${track.title} by ${track.artist}`}

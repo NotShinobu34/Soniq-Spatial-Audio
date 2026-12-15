@@ -4,7 +4,7 @@ import type { ThemeMode, Track } from '../../types/soniq';
 import { formatTimeShort } from './NowPlayingBar';
 
 interface StageModeOverlayProps {
-  track: Track;
+  track: Track | null;
   currentTimeSec: number;
   isPlaying: boolean;
   spatialEnabled: boolean;
@@ -30,6 +30,7 @@ export function StageModeOverlay({
   const isLight = theme === 'light';
 
   const activeLineIndex = useMemo(() => {
+    if (!track) return 0;
     let idx = 0;
     for (let i = 0; i < track.lyrics.length; i++) {
       if (currentTimeSec >= track.lyrics[i].time) {
@@ -37,7 +38,7 @@ export function StageModeOverlay({
       }
     }
     return idx;
-  }, [currentTimeSec, track.lyrics]);
+  }, [currentTimeSec, track]);
 
   useEffect(() => {
     const el = activeLineRef.current;
@@ -60,7 +61,7 @@ export function StageModeOverlay({
             style={{ backgroundColor: 'var(--accent-emerald)' }}
           />
           <span className="font-mono-tabular text-xs uppercase tracking-wider">
-            3D Stage Mode · {track.bitrate}
+            3D Stage Mode · {track ? track.bitrate : 'IDLE AMBIENT CORE'}
           </span>
           <span
             className="hidden sm:inline font-mono-tabular text-xs"
@@ -126,13 +127,15 @@ export function StageModeOverlay({
                 <span>Synced Acoustic Lyrics</span>
               </div>
               <h2 className="font-display font-bold text-xl sm:text-2xl truncate mt-0.5">
-                {track.title}
+                {track ? track.title : 'Ready to Stream'}
               </h2>
               <p
                 className="text-xs truncate"
                 style={{ color: 'var(--text-secondary)' }}
               >
-                {track.artist} · {track.bpm} BPM · {track.keySignature}
+                {track
+                  ? `${track.artist} · ${track.bpm} BPM · ${track.keySignature}`
+                  : 'Choose a track or import local audio to activate live lyrics'}
               </p>
             </div>
           </div>
@@ -141,51 +144,61 @@ export function StageModeOverlay({
             className="flex-1 overflow-y-auto py-4 space-y-2.5 pr-1"
             aria-label="Synchronized track lyrics"
           >
-            {track.lyrics.map((line, i) => {
-              const isActive = i === activeLineIndex;
-              const isPast = i < activeLineIndex;
+            {track ? (
+              track.lyrics.map((line, i) => {
+                const isActive = i === activeLineIndex;
+                const isPast = i < activeLineIndex;
 
-              return (
-                <button
-                  key={`${track.id}-${i}-${line.time}`}
-                  ref={isActive ? activeLineRef : undefined}
-                  type="button"
-                  onClick={() => onSeek(line.time)}
-                  className="focus-ring w-full text-left px-3 py-2 rounded-xl transition-all duration-300 flex items-baseline gap-3 cursor-pointer"
-                  style={{
-                    backgroundColor: isActive
-                      ? 'rgba(16, 185, 129, 0.14)'
-                      : 'transparent',
-                    opacity: isActive ? 1 : isPast ? 0.65 : 0.48,
-                  }}
-                >
-                  <span
-                    className="font-mono-tabular text-[11px] shrink-0"
+                return (
+                  <button
+                    key={`${track.id}-${i}-${line.time}`}
+                    ref={isActive ? activeLineRef : undefined}
+                    type="button"
+                    onClick={() => onSeek(line.time)}
+                    className="focus-ring w-full text-left px-3 py-2 rounded-xl transition-all duration-300 flex items-baseline gap-3 cursor-pointer"
                     style={{
-                      color: isActive
-                        ? 'var(--accent-emerald-text)'
-                        : 'var(--text-muted)',
+                      backgroundColor: isActive
+                        ? 'rgba(16, 185, 129, 0.14)'
+                        : 'transparent',
+                      opacity: isActive ? 1 : isPast ? 0.65 : 0.48,
                     }}
                   >
-                    {formatTimeShort(line.time)}
-                  </span>
-                  <span
-                    className={`font-display leading-snug transition-all duration-300 ${
-                      isActive
-                        ? 'text-lg sm:text-xl font-bold'
-                        : 'text-sm sm:text-base font-medium'
-                    }`}
-                    style={{
-                      color: isActive
-                        ? 'var(--text-primary)'
-                        : 'var(--text-secondary)',
-                    }}
-                  >
-                    {line.text}
-                  </span>
-                </button>
-              );
-            })}
+                    <span
+                      className="font-mono-tabular text-[11px] shrink-0"
+                      style={{
+                        color: isActive
+                          ? 'var(--accent-emerald-text)'
+                          : 'var(--text-muted)',
+                      }}
+                    >
+                      {formatTimeShort(line.time)}
+                    </span>
+                    <span
+                      className={`font-display leading-snug transition-all duration-300 ${
+                        isActive
+                          ? 'text-lg sm:text-xl font-bold'
+                          : 'text-sm sm:text-base font-medium'
+                      }`}
+                      style={{
+                        color: isActive
+                          ? 'var(--text-primary)'
+                          : 'var(--text-secondary)',
+                      }}
+                    >
+                      {line.text}
+                    </span>
+                  </button>
+                );
+              })
+            ) : (
+              <p
+                className="text-sm py-4"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                No active audio stream. Pick any track from Home, Search, or
+                Your Library to begin playback.
+              </p>
+            )}
           </div>
         </div>
       </div>

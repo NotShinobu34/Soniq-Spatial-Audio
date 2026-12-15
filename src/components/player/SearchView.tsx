@@ -9,7 +9,7 @@ import { TrackArtwork } from './TrackArtwork';
 interface SearchViewProps {
   tracks: Track[];
   genres: GenreTile[];
-  activeTrackId: TrackId;
+  activeTrackId: TrackId | null;
   likedTrackIds: Set<TrackId>;
   isPlaying: boolean;
   reducedMotion: boolean;

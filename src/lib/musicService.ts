@@ -82,13 +82,10 @@ function hashIndex(input: string, mod: number): number {
   return Math.abs(hash) % mod;
 }
 
-function inferSynthProfile(
+function inferMoodAffinity(
   genre: string,
   bpm: number
-): {
-  synthConfig: Track['synthConfig'];
-  moodAffinity: Record<MoodPromptId, number>;
-} {
+): Record<MoodPromptId, number> {
   const g = genre.toLowerCase();
   if (
     g.includes('electronic') ||
@@ -100,21 +97,10 @@ function inferSynthProfile(
     bpm >= 115
   ) {
     return {
-      synthConfig: {
-        baseFreq: 138.59,
-        chordOffsets: [0, 3, 7, 11, 15],
-        pulseDivisor: 4,
-        filterCutoff: 1750,
-        waveform: 'sawtooth',
-        subWaveform: 'triangle',
-        textureType: 'arp',
-      },
-      moodAffinity: {
-        'kinetic-drive': 95,
-        'spatial-drift': 84,
-        'deep-focus': 62,
-        'analog-warmth': 44,
-      },
+      'kinetic-drive': 95,
+      'spatial-drift': 84,
+      'deep-focus': 62,
+      'analog-warmth': 44,
     };
   }
 
@@ -126,40 +112,18 @@ function inferSynthProfile(
     g.includes('jazz')
   ) {
     return {
-      synthConfig: {
-        baseFreq: 146.83,
-        chordOffsets: [0, 4, 7, 11, 14],
-        pulseDivisor: 2,
-        filterCutoff: 1120,
-        waveform: 'sine',
-        subWaveform: 'sine',
-        textureType: 'rain',
-      },
-      moodAffinity: {
-        'analog-warmth': 94,
-        'spatial-drift': 92,
-        'deep-focus': 88,
-        'kinetic-drive': 38,
-      },
+      'analog-warmth': 94,
+      'spatial-drift': 92,
+      'deep-focus': 88,
+      'kinetic-drive': 38,
     };
   }
 
   return {
-    synthConfig: {
-      baseFreq: 174.61,
-      chordOffsets: [0, 3, 7, 10, 14],
-      pulseDivisor: 2,
-      filterCutoff: 960,
-      waveform: 'triangle',
-      subWaveform: 'sine',
-      textureType: 'vinyl',
-    },
-    moodAffinity: {
-      'deep-focus': 92,
-      'analog-warmth': 86,
-      'spatial-drift': 84,
-      'kinetic-drive': 64,
-    },
+    'deep-focus': 92,
+    'analog-warmth': 86,
+    'spatial-drift': 84,
+    'kinetic-drive': 64,
   };
 }
 
@@ -185,7 +149,7 @@ function mapAudiusTrack(item: AudiusTrackItem): Track | null {
     item.artwork?.['150x150'] ||
     undefined;
 
-  const { synthConfig, moodAffinity } = inferSynthProfile(genre, bpm);
+  const moodAffinity = inferMoodAffinity(genre, bpm);
 
   return {
     id: `audius-${rawId}`,
@@ -209,7 +173,6 @@ function mapAudiusTrack(item: AudiusTrackItem): Track | null {
       rawId
     )}/stream?app_name=${AUDIUS_APP_NAME}`,
     moodAffinity,
-    synthConfig,
     lyrics: [
       { time: 0, text: `${title} — ${artist}` },
       { time: 10, text: 'Streaming live via Audius Open Audio...' },
@@ -448,15 +411,6 @@ export function createTrackFromLocalFile(file: File): Track {
       'analog-warmth': 90,
       'spatial-drift': 90,
       'kinetic-drive': 80,
-    },
-    synthConfig: {
-      baseFreq: 164.81,
-      chordOffsets: [0, 3, 7, 10, 14],
-      pulseDivisor: 2,
-      filterCutoff: 1200,
-      waveform: 'triangle',
-      subWaveform: 'sine',
-      textureType: 'vinyl',
     },
     lyrics: [
       { time: 0, text: `${title} — ${artist}` },

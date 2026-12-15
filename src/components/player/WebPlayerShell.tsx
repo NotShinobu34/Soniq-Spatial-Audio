@@ -27,7 +27,9 @@ interface WebPlayerShellProps {
   localTracks: Track[];
   isLoadingTrending: boolean;
   lyricsLoading: boolean;
-  activeTrack: Track;
+  activeTrack: Track | null;
+  canPlay: boolean;
+  playbackNotice: string | null;
   isPlaying: boolean;
   currentTimeSec: number;
   spatialEnabled: boolean;
@@ -72,6 +74,8 @@ export function WebPlayerShell({
   isLoadingTrending,
   lyricsLoading,
   activeTrack,
+  canPlay,
+  playbackNotice,
   isPlaying,
   currentTimeSec,
   spatialEnabled,
@@ -324,6 +328,21 @@ export function WebPlayerShell({
               tabIndex={-1}
               className="flex-1 overflow-y-auto px-4 sm:px-6 pt-5 pb-4 focus:outline-none"
             >
+              {playbackNotice && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="mb-4 px-4 py-2.5 rounded-xl border text-xs font-medium"
+                  style={{
+                    backgroundColor: 'rgba(139, 92, 246, 0.14)',
+                    borderColor: 'rgba(139, 92, 246, 0.42)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  {playbackNotice}
+                </div>
+              )}
+
               {activeView === 'home' && (
                 <HomeView
                   tracks={allTracks}
@@ -331,7 +350,7 @@ export function WebPlayerShell({
                   isLoadingTrending={isLoadingTrending}
                   playlists={PLAYLISTS}
                   moodPrompts={MOOD_PROMPTS}
-                  activeTrackId={activeTrack.id}
+                  activeTrackId={activeTrack?.id ?? null}
                   selectedMoodId={selectedMoodId}
                   isPlaying={isPlaying}
                   onPlayTrack={onPlayTrack}
@@ -359,7 +378,7 @@ export function WebPlayerShell({
                 <SearchView
                   tracks={allTracks}
                   genres={GENRE_TILES}
-                  activeTrackId={activeTrack.id}
+                  activeTrackId={activeTrack?.id ?? null}
                   likedTrackIds={likedTrackIds}
                   isPlaying={isPlaying}
                   reducedMotion={reducedMotion}
@@ -376,11 +395,12 @@ export function WebPlayerShell({
                   playlistId={activePlaylistId}
                   playlists={PLAYLISTS}
                   allTracks={allTracks}
+                  trendingTracks={trendingTracks}
                   localTracks={localTracks}
                   moodPrompts={MOOD_PROMPTS}
                   selectedMoodId={selectedMoodId}
                   libraryFilter={libraryFilter}
-                  activeTrackId={activeTrack.id}
+                  activeTrackId={activeTrack?.id ?? null}
                   likedTrackIds={likedTrackIds}
                   isPlaying={isPlaying}
                   reducedMotion={reducedMotion}
@@ -398,11 +418,11 @@ export function WebPlayerShell({
                   track={activeTrack}
                   currentTimeSec={currentTimeSec}
                   isPlaying={isPlaying}
-                  isLiked={likedTrackIds.has(activeTrack.id)}
+                  isLiked={activeTrack ? likedTrackIds.has(activeTrack.id) : false}
                   lyricsLoading={lyricsLoading}
                   reducedMotion={reducedMotion}
                   onTogglePlay={onTogglePlay}
-                  onToggleLike={() => onToggleLike(activeTrack.id)}
+                  onToggleLike={() => activeTrack && onToggleLike(activeTrack.id)}
                   onSeek={onScrub}
                 />
               )}
@@ -414,9 +434,10 @@ export function WebPlayerShell({
       {/* Zone 3: Persistent Bottom Player Dock (includes floating 5-Band EQ Popover) */}
       <NowPlayingBar
         activeTrack={activeTrack}
+        canPlay={canPlay}
         isPlaying={isPlaying}
         currentTimeSec={currentTimeSec}
-        isLiked={likedTrackIds.has(activeTrack.id)}
+        isLiked={activeTrack ? likedTrackIds.has(activeTrack.id) : false}
         shuffle={shuffle}
         repeat={repeat}
         automixEnabled={automixEnabled}
@@ -430,7 +451,7 @@ export function WebPlayerShell({
         onTogglePlay={onTogglePlay}
         onStepTrack={onStepTrack}
         onScrub={onScrub}
-        onToggleLike={() => onToggleLike(activeTrack.id)}
+        onToggleLike={() => activeTrack && onToggleLike(activeTrack.id)}
         onToggleShuffle={onToggleShuffle}
         onCycleRepeat={onCycleRepeat}
         onToggleAutomix={onToggleAutomix}

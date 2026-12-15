@@ -321,10 +321,10 @@ export function SoniqVinylCore({
     );
     camera.lookAt(lookAtTarget);
 
-    // Map `mid` frequency band to vinyl spin velocity & subtle chromatic aberration shift
-    if (discSpinRef.current && !reducedMotion) {
-      const baseSpin = isPlaying ? 0.24 * (bpm / 60) * 1.45 : 0.22;
-      const midSpinBoost = isPlaying ? smoothed.mid * 1.55 : 0;
+    // Keep 3D glass vinyl stationary when isPlaying is false
+    if (discSpinRef.current && isPlaying && !reducedMotion) {
+      const baseSpin = 0.24 * (bpm / 60) * 1.45;
+      const midSpinBoost = smoothed.mid * 1.55;
       discSpinRef.current.rotation.z -= dt * (baseSpin + midSpinBoost);
     }
 
@@ -355,7 +355,8 @@ export function SoniqVinylCore({
 
     if (emeraldLightRef.current) {
       const baseEmerald = isLight ? 14 : 22;
-      const targetEmerald = baseEmerald + smoothed.treble * (isLight ? 14 : 26);
+      const targetEmerald =
+        baseEmerald + (isPlaying ? smoothed.treble * (isLight ? 14 : 26) : 0);
       emeraldLightRef.current.intensity = THREE.MathUtils.lerp(
         emeraldLightRef.current.intensity,
         targetEmerald,
@@ -366,7 +367,8 @@ export function SoniqVinylCore({
 
     if (violetLightRef.current) {
       const baseViolet = isLight ? 10 : 18;
-      const targetViolet = baseViolet + smoothed.treble * (isLight ? 12 : 22);
+      const targetViolet =
+        baseViolet + (isPlaying ? smoothed.treble * (isLight ? 12 : 22) : 0);
       violetLightRef.current.intensity = THREE.MathUtils.lerp(
         violetLightRef.current.intensity,
         targetViolet,
@@ -375,14 +377,14 @@ export function SoniqVinylCore({
       violetLightRef.current.color.lerp(targetColorB, 0.08);
     }
 
-    // Spatial halo pulse driven by bass + overall energy
+    // Spatial halo pulse driven by bass + overall energy (stationary when paused)
     if (spatialRingRef.current) {
       const targetRingScale = spatialEnabled
-        ? 1.0 + (isPlaying ? smoothed.bass * 0.065 + smoothed.energy * 0.04 : 0.02)
+        ? 1.0 + (isPlaying ? smoothed.bass * 0.065 + smoothed.energy * 0.04 : 0.0)
         : 0.92;
       const rs = THREE.MathUtils.lerp(spatialRingRef.current.scale.x, targetRingScale, 0.16);
       spatialRingRef.current.scale.setScalar(rs);
-      if (!reducedMotion && spatialEnabled) {
+      if (isPlaying && !reducedMotion && spatialEnabled) {
         spatialRingRef.current.rotation.z += dt * (0.35 + smoothed.mid * 0.45);
       }
     }

@@ -4,7 +4,7 @@ import type { Track } from '../../types/soniq';
 import { TrackArtwork } from './TrackArtwork';
 
 interface LyricsViewProps {
-  track: Track;
+  track: Track | null;
   currentTimeSec: number;
   isPlaying: boolean;
   isLiked: boolean;
@@ -40,6 +40,7 @@ export function LyricsView({
   const activeLineRef = useRef<HTMLButtonElement>(null);
 
   const activeLineIndex = useMemo(() => {
+    if (!track) return 0;
     let idx = 0;
     for (let i = 0; i < track.lyrics.length; i++) {
       if (currentTimeSec >= track.lyrics[i].time) {
@@ -47,7 +48,7 @@ export function LyricsView({
       }
     }
     return idx;
-  }, [currentTimeSec, track.lyrics]);
+  }, [currentTimeSec, track]);
 
   useEffect(() => {
     const el = activeLineRef.current;
@@ -57,6 +58,28 @@ export function LyricsView({
       behavior: reducedMotion ? 'auto' : 'smooth',
     });
   }, [activeLineIndex, reducedMotion]);
+
+  if (!track) {
+    return (
+      <div className="soniq-glass rounded-3xl p-8 sm:p-12 text-center space-y-3">
+        <Sparkles
+          className="size-6 mx-auto"
+          style={{ color: 'var(--accent-emerald-text)' }}
+          aria-hidden="true"
+        />
+        <h1 className="font-display font-bold text-2xl tracking-tight">
+          No Track Playing
+        </h1>
+        <p
+          className="text-sm max-w-md mx-auto"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          Select a stream from Home or Search, or import a local MP3, WAV, or
+          FLAC file in Your Library to view millisecond-synced LRCLIB lyrics.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 pb-6 items-start">

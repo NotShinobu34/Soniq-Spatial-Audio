@@ -48,15 +48,6 @@ export interface Track {
   keySignature: string;
   audioUrl?: string;
   moodAffinity: Record<MoodPromptId, number>;
-  synthConfig: {
-    baseFreq: number;
-    chordOffsets: number[];
-    pulseDivisor: number;
-    filterCutoff: number;
-    waveform: OscillatorType;
-    subWaveform: OscillatorType;
-    textureType: 'vinyl' | 'arp' | 'rain';
-  };
   lyrics: LyricLine[];
 }
 
