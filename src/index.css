@@ -25,6 +25,9 @@
   --accent-emerald-glow: rgba(16, 185, 129, 0.32);
   --accent-violet: #8b5cf6;
   --accent-violet-text: #a78bfa;
+  --accent-dynamic: #10b981;
+  --accent-dynamic-secondary: #8b5cf6;
+  --accent-dynamic-glow: rgba(16, 185, 129, 0.32);
   --shadow-card: 0 24px 60px -15px rgba(0, 0, 0, 0.72);
   --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.09);
   --spotlight-inner: rgba(16, 185, 129, 0.12);
@@ -51,6 +54,9 @@
   --accent-emerald-glow: rgba(16, 185, 129, 0.22);
   --accent-violet: #8b5cf6;
   --accent-violet-text: #6d28d9;
+  --accent-dynamic: #10b981;
+  --accent-dynamic-secondary: #8b5cf6;
+  --accent-dynamic-glow: rgba(16, 185, 129, 0.24);
   --shadow-card: 0 20px 50px -12px rgba(15, 23, 42, 0.09), 0 4px 14px -2px rgba(15, 23, 42, 0.04);
   --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.95);
   --spotlight-inner: rgba(16, 185, 129, 0.09);
@@ -234,6 +240,44 @@ body {
   background: #ffffff;
   border: 2px solid var(--accent-emerald);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+/* Vertical parametric EQ fader slider */
+.soniq-eq-vertical {
+  -webkit-appearance: none;
+  appearance: none;
+  writing-mode: vertical-lr;
+  direction: rtl;
+  width: 8px;
+  height: 120px;
+  border-radius: 9999px;
+  cursor: pointer;
+}
+
+.soniq-eq-vertical::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid var(--accent-dynamic);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
+  transition: transform 150ms ease;
+}
+
+.soniq-eq-vertical:hover::-webkit-slider-thumb,
+.soniq-eq-vertical:focus-visible::-webkit-slider-thumb {
+  transform: scale(1.14);
+}
+
+.soniq-eq-vertical::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid var(--accent-dynamic);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
 }
 
 /* Animated 3-bar equalizer for active track row */

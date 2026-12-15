@@ -21,6 +21,8 @@ interface SoniqVinylCoreProps {
   isPlaying: boolean;
   bpm: number;
   spatialEnabled: boolean;
+  dynamicPrimaryHex: string;
+  dynamicSecondaryHex: string;
   emeraldLightRef: RefObject<THREE.PointLight | null>;
   violetLightRef: RefObject<THREE.PointLight | null>;
   reducedMotion: boolean;
@@ -68,6 +70,8 @@ export function SoniqVinylCore({
   isPlaying,
   bpm,
   spatialEnabled,
+  dynamicPrimaryHex,
+  dynamicSecondaryHex,
   emeraldLightRef,
   violetLightRef,
   reducedMotion,
@@ -78,6 +82,16 @@ export function SoniqVinylCore({
   const vinylMaterialRef =
     useRef<ComponentRef<typeof MeshTransmissionMaterial>>(null);
   const collarMaterialRef = useRef<THREE.MeshStandardMaterial>(null);
+  const targetColorA = useMemo(() => new THREE.Color('#10b981'), []);
+  const targetColorB = useMemo(() => new THREE.Color('#8b5cf6'), []);
+
+  useEffect(() => {
+    targetColorA.set(dynamicPrimaryHex);
+  }, [dynamicPrimaryHex, targetColorA]);
+
+  useEffect(() => {
+    targetColorB.set(dynamicSecondaryHex);
+  }, [dynamicSecondaryHex, targetColorB]);
 
   const audioBandsRef = useRef<FrequencyBands>({
     bass: 0,
@@ -325,7 +339,7 @@ export function SoniqVinylCore({
       );
     }
 
-    // Map `treble` frequency band to emerald/violet rim-light intensity
+    // Map `treble` & dynamic album-art palette to rim-light intensity and color
     if (collarMaterialRef.current) {
       const targetCollarGlow = isPlaying
         ? 0.7 + smoothed.treble * 1.65
@@ -335,6 +349,8 @@ export function SoniqVinylCore({
         targetCollarGlow,
         0.22
       );
+      collarMaterialRef.current.color.lerp(targetColorA, 0.08);
+      collarMaterialRef.current.emissive.lerp(targetColorA, 0.08);
     }
 
     if (emeraldLightRef.current) {
@@ -345,6 +361,7 @@ export function SoniqVinylCore({
         targetEmerald,
         0.22
       );
+      emeraldLightRef.current.color.lerp(targetColorA, 0.08);
     }
 
     if (violetLightRef.current) {
@@ -355,6 +372,7 @@ export function SoniqVinylCore({
         targetViolet,
         0.22
       );
+      violetLightRef.current.color.lerp(targetColorB, 0.08);
     }
 
     // Spatial halo pulse driven by bass + overall energy
@@ -459,6 +477,8 @@ export function SoniqVinylCore({
         isPlaying={isPlaying}
         bpm={bpm}
         spatialEnabled={spatialEnabled}
+        dynamicPrimaryHex={dynamicPrimaryHex}
+        dynamicSecondaryHex={dynamicSecondaryHex}
         audioBandsRef={audioBandsRef}
         scrollIntensityRef={scrollIntensityRef}
         reducedMotion={reducedMotion}

@@ -12,7 +12,6 @@ import type {
   Track,
   TrackId,
 } from '../../types/soniq';
-import { EqDrawer } from './EqDrawer';
 import { HomeView } from './HomeView';
 import { LyricsView } from './LyricsView';
 import { NowPlayingBar } from './NowPlayingBar';
@@ -37,6 +36,7 @@ interface WebPlayerShellProps {
   eq: EqSettings;
   shuffle: boolean;
   repeat: RepeatMode;
+  automixEnabled: boolean;
   stageMode: boolean;
   selectedMoodId: MoodPromptId;
   activePlaylistId: PlaylistId;
@@ -53,6 +53,7 @@ interface WebPlayerShellProps {
   onToggleLike: (trackId: TrackId) => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
+  onToggleAutomix: () => void;
   onToggleSpatial: () => void;
   onToggleStageMode: () => void;
   onSetStageMode: (next: boolean) => void;
@@ -79,6 +80,7 @@ export function WebPlayerShell({
   eq,
   shuffle,
   repeat,
+  automixEnabled,
   stageMode,
   selectedMoodId,
   activePlaylistId,
@@ -95,6 +97,7 @@ export function WebPlayerShell({
   onToggleLike,
   onToggleShuffle,
   onCycleRepeat,
+  onToggleAutomix,
   onToggleSpatial,
   onToggleStageMode,
   onSetStageMode,
@@ -408,18 +411,7 @@ export function WebPlayerShell({
         </div>
       )}
 
-      {/* Slide-up 3-Band EQ Drawer */}
-      <EqDrawer
-        open={eqOpen && !stageMode}
-        eq={eq}
-        spatialEnabled={spatialEnabled}
-        isPlaying={isPlaying}
-        onChangeEq={onChangeEq}
-        onToggleSpatial={onToggleSpatial}
-        onClose={() => setEqOpen(false)}
-      />
-
-      {/* Zone 3: Persistent Bottom Player Dock */}
+      {/* Zone 3: Persistent Bottom Player Dock (includes floating 5-Band EQ Popover) */}
       <NowPlayingBar
         activeTrack={activeTrack}
         isPlaying={isPlaying}
@@ -427,7 +419,10 @@ export function WebPlayerShell({
         isLiked={likedTrackIds.has(activeTrack.id)}
         shuffle={shuffle}
         repeat={repeat}
+        automixEnabled={automixEnabled}
         eqOpen={eqOpen && !stageMode}
+        eq={eq}
+        spatialEnabled={spatialEnabled}
         lyricsActive={lyricsActive}
         stageMode={stageMode}
         volume={volume}
@@ -438,10 +433,14 @@ export function WebPlayerShell({
         onToggleLike={() => onToggleLike(activeTrack.id)}
         onToggleShuffle={onToggleShuffle}
         onCycleRepeat={onCycleRepeat}
+        onToggleAutomix={onToggleAutomix}
         onToggleEq={() => {
           if (stageMode) onSetStageMode(false);
           setEqOpen((prev) => !prev);
         }}
+        onCloseEq={() => setEqOpen(false)}
+        onChangeEq={onChangeEq}
+        onToggleSpatial={onToggleSpatial}
         onToggleLyrics={handleToggleLyrics}
         onToggleStageMode={onToggleStageMode}
         onChangeVolume={onChangeVolume}

@@ -1,4 +1,5 @@
 import {
+  ArrowLeftRight,
   Disc3,
   Heart,
   Maximize2,
@@ -15,7 +16,9 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import type { EqSettings } from '../../lib/audioEngine';
 import type { RepeatMode, Track } from '../../types/soniq';
+import { EqDrawer } from './EqDrawer';
 import { TrackArtwork } from './TrackArtwork';
 
 interface NowPlayingBarProps {
@@ -25,7 +28,10 @@ interface NowPlayingBarProps {
   isLiked: boolean;
   shuffle: boolean;
   repeat: RepeatMode;
+  automixEnabled: boolean;
   eqOpen: boolean;
+  eq: EqSettings;
+  spatialEnabled: boolean;
   lyricsActive: boolean;
   stageMode: boolean;
   volume: number;
@@ -36,7 +42,11 @@ interface NowPlayingBarProps {
   onToggleLike: () => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
+  onToggleAutomix: () => void;
   onToggleEq: () => void;
+  onCloseEq: () => void;
+  onChangeEq: (next: EqSettings) => void;
+  onToggleSpatial: () => void;
   onToggleLyrics: () => void;
   onToggleStageMode: () => void;
   onChangeVolume: (nextVol: number) => void;
@@ -57,7 +67,10 @@ export function NowPlayingBar({
   isLiked,
   shuffle,
   repeat,
+  automixEnabled,
   eqOpen,
+  eq,
+  spatialEnabled,
   lyricsActive,
   stageMode,
   volume,
@@ -68,7 +81,11 @@ export function NowPlayingBar({
   onToggleLike,
   onToggleShuffle,
   onCycleRepeat,
+  onToggleAutomix,
   onToggleEq,
+  onCloseEq,
+  onChangeEq,
+  onToggleSpatial,
   onToggleLyrics,
   onToggleStageMode,
   onChangeVolume,
@@ -90,8 +107,19 @@ export function NowPlayingBar({
   return (
     <footer
       aria-label="Now playing controls"
-      className="soniq-glass-elevated rounded-2xl px-3 sm:px-5 py-2.5 sm:py-3 shrink-0"
+      className="relative soniq-glass-elevated rounded-2xl px-3 sm:px-5 py-2.5 sm:py-3 shrink-0"
     >
+      {/* Floating 5-Band EQ Popover anchored above the bottom bar */}
+      <EqDrawer
+        open={eqOpen}
+        eq={eq}
+        spatialEnabled={spatialEnabled}
+        isPlaying={isPlaying}
+        onChangeEq={onChangeEq}
+        onToggleSpatial={onToggleSpatial}
+        onClose={onCloseEq}
+      />
+
       <div className="grid grid-cols-1 md:grid-cols-12 items-center gap-3 md:gap-4">
         {/* Left: Active Track Cover + Metadata + Like Toggle */}
         <div className="md:col-span-4 flex items-center gap-3 min-w-0">
@@ -111,9 +139,9 @@ export function NowPlayingBar({
               <span
                 className="hidden xl:inline-block font-mono-tabular text-[10px] uppercase px-1.5 py-0.5 rounded border shrink-0"
                 style={{
-                  borderColor: 'rgba(16, 185, 129, 0.35)',
-                  color: 'var(--accent-emerald-text)',
-                  backgroundColor: 'rgba(16, 185, 129, 0.1)',
+                  borderColor: 'var(--accent-dynamic)',
+                  color: 'var(--accent-dynamic)',
+                  backgroundColor: 'var(--accent-dynamic-glow)',
                 }}
               >
                 24-BIT
@@ -134,7 +162,7 @@ export function NowPlayingBar({
             aria-label={isLiked ? `Unlike ${activeTrack.title}` : `Like ${activeTrack.title}`}
             className="focus-ring size-11 rounded-full flex items-center justify-center transition-transform active:scale-90 cursor-pointer shrink-0"
             style={{
-              color: isLiked ? 'var(--accent-emerald)' : 'var(--text-secondary)',
+              color: isLiked ? 'var(--accent-dynamic)' : 'var(--text-secondary)',
             }}
           >
             <Heart
@@ -154,8 +182,8 @@ export function NowPlayingBar({
               aria-label={shuffle ? 'Disable shuffle' : 'Enable shuffle'}
               className="focus-ring size-10 rounded-full flex items-center justify-center transition-colors cursor-pointer"
               style={{
-                color: shuffle ? 'var(--accent-emerald-text)' : 'var(--text-secondary)',
-                backgroundColor: shuffle ? 'rgba(16, 185, 129, 0.14)' : 'transparent',
+                color: shuffle ? 'var(--accent-dynamic)' : 'var(--text-secondary)',
+                backgroundColor: shuffle ? 'var(--accent-dynamic-glow)' : 'transparent',
               }}
             >
               <Shuffle className="size-4" aria-hidden="true" />
@@ -178,8 +206,8 @@ export function NowPlayingBar({
               className="focus-ring size-11 rounded-full text-white flex items-center justify-center transition-transform active:scale-95 cursor-pointer"
               style={{
                 background:
-                  'linear-gradient(135deg, var(--accent-emerald) 0%, var(--accent-emerald-deep) 100%)',
-                boxShadow: '0 6px 20px -4px var(--accent-emerald-glow)',
+                  'linear-gradient(135deg, var(--accent-dynamic) 0%, var(--accent-dynamic-secondary) 100%)',
+                boxShadow: '0 6px 20px -4px var(--accent-dynamic-glow)',
               }}
             >
               {isPlaying ? (
@@ -211,10 +239,10 @@ export function NowPlayingBar({
               style={{
                 color:
                   repeat !== 'off'
-                    ? 'var(--accent-emerald-text)'
+                    ? 'var(--accent-dynamic)'
                     : 'var(--text-secondary)',
                 backgroundColor:
-                  repeat !== 'off' ? 'rgba(16, 185, 129, 0.14)' : 'transparent',
+                  repeat !== 'off' ? 'var(--accent-dynamic-glow)' : 'transparent',
               }}
             >
               {repeat === 'one' ? (
@@ -242,7 +270,7 @@ export function NowPlayingBar({
               aria-valuetext={`${formatTimeShort(currentTimeSec)} of ${formatTimeShort(activeTrack.durationSec)}`}
               className="focus-ring soniq-range flex-1 min-w-0"
               style={{
-                background: `linear-gradient(90deg, var(--accent-emerald) ${progressPct}%, var(--border-strong) ${progressPct}%)`,
+                background: `linear-gradient(90deg, var(--accent-dynamic) ${progressPct}%, var(--border-strong) ${progressPct}%)`,
               }}
             />
             <span
@@ -254,24 +282,46 @@ export function NowPlayingBar({
           </div>
         </div>
 
-        {/* Right: EQ Drawer Toggle + Lyrics Toggle + 3D Stage Toggle + Volume Slider */}
-        <div className="md:col-span-4 flex items-center justify-between md:justify-end gap-1.5 sm:gap-2">
+        {/* Right: Automix (3s) + EQ Popover + Lyrics + 3D Stage + Volume Slider */}
+        <div className="md:col-span-4 flex items-center justify-between md:justify-end gap-1.5">
+          <button
+            type="button"
+            onClick={onToggleAutomix}
+            aria-pressed={automixEnabled}
+            aria-label="Automix (3s Crossfade)"
+            title="Automix (3s Crossfade)"
+            className="focus-ring h-10 px-2.5 rounded-full border text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+            style={{
+              backgroundColor: automixEnabled
+                ? 'var(--accent-dynamic-glow)'
+                : 'var(--bg-pill)',
+              borderColor: automixEnabled
+                ? 'var(--accent-dynamic)'
+                : 'var(--border-hairline)',
+              color: automixEnabled
+                ? 'var(--text-primary)'
+                : 'var(--text-secondary)',
+            }}
+          >
+            <ArrowLeftRight className="size-3.5" aria-hidden="true" />
+            <span className="hidden xl:inline whitespace-nowrap">Automix</span>
+            <span className="font-mono-tabular text-[10px]">3s</span>
+          </button>
+
           <button
             type="button"
             onClick={onToggleEq}
             aria-pressed={eqOpen}
-            aria-label={eqOpen ? 'Close EQ drawer' : 'Open EQ drawer'}
-            className="focus-ring h-10 px-2.5 sm:px-3 rounded-full border text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+            aria-label={eqOpen ? 'Close EQ popover' : 'Open EQ popover'}
+            className="focus-ring h-10 px-2.5 rounded-full border text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0"
             style={{
               backgroundColor: eqOpen
-                ? 'rgba(16, 185, 129, 0.16)'
+                ? 'var(--accent-dynamic-glow)'
                 : 'var(--bg-pill)',
               borderColor: eqOpen
-                ? 'rgba(16, 185, 129, 0.45)'
+                ? 'var(--accent-dynamic)'
                 : 'var(--border-hairline)',
-              color: eqOpen
-                ? 'var(--accent-emerald-text)'
-                : 'var(--text-secondary)',
+              color: eqOpen ? 'var(--text-primary)' : 'var(--text-secondary)',
             }}
           >
             <SlidersHorizontal className="size-3.5" aria-hidden="true" />
@@ -283,21 +333,21 @@ export function NowPlayingBar({
             onClick={onToggleLyrics}
             aria-pressed={lyricsActive}
             aria-label={lyricsActive ? 'Close synced lyrics view' : 'Open synced lyrics view'}
-            className="focus-ring h-10 px-2.5 sm:px-3 rounded-full border text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+            className="focus-ring h-10 px-2.5 rounded-full border text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0"
             style={{
               backgroundColor: lyricsActive
-                ? 'rgba(16, 185, 129, 0.16)'
+                ? 'var(--accent-dynamic-glow)'
                 : 'var(--bg-pill)',
               borderColor: lyricsActive
-                ? 'rgba(16, 185, 129, 0.45)'
+                ? 'var(--accent-dynamic)'
                 : 'var(--border-hairline)',
               color: lyricsActive
-                ? 'var(--accent-emerald-text)'
+                ? 'var(--text-primary)'
                 : 'var(--text-secondary)',
             }}
           >
             <Mic2 className="size-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Lyrics</span>
+            <span className="hidden lg:inline">Lyrics</span>
           </button>
 
           <button
@@ -305,16 +355,16 @@ export function NowPlayingBar({
             onClick={onToggleStageMode}
             aria-pressed={stageMode}
             aria-label={stageMode ? 'Exit 3D Stage Mode' : 'Enter 3D Stage Mode'}
-            className="focus-ring h-10 px-2.5 sm:px-3 rounded-full border text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+            className="focus-ring h-10 px-2.5 rounded-full border text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0"
             style={{
               backgroundColor: stageMode
-                ? 'rgba(139, 92, 246, 0.18)'
+                ? 'rgba(139, 92, 246, 0.22)'
                 : 'var(--bg-pill)',
               borderColor: stageMode
-                ? 'rgba(139, 92, 246, 0.5)'
+                ? 'var(--accent-dynamic-secondary)'
                 : 'var(--border-hairline)',
               color: stageMode
-                ? 'var(--accent-violet-text)'
+                ? 'var(--text-primary)'
                 : 'var(--text-primary)',
             }}
           >
@@ -323,19 +373,19 @@ export function NowPlayingBar({
             ) : (
               <Maximize2 className="size-3.5" aria-hidden="true" />
             )}
-            <span className="hidden lg:inline whitespace-nowrap">
+            <span className="hidden xl:inline whitespace-nowrap">
               3D Stage
             </span>
-            <Disc3 className="size-3.5 lg:hidden" aria-hidden="true" />
+            <Disc3 className="size-3.5 xl:hidden" aria-hidden="true" />
           </button>
 
-          <div className="flex items-center gap-1 min-w-[96px] sm:min-w-[118px]">
+          <div className="flex items-center gap-1 min-w-[84px] sm:min-w-[104px]">
             <button
               type="button"
               onClick={onToggleMute}
               aria-label={isMuted ? 'Unmute volume' : 'Mute volume'}
               aria-pressed={isMuted}
-              className="focus-ring size-10 rounded-full flex items-center justify-center cursor-pointer shrink-0"
+              className="focus-ring size-9 rounded-full flex items-center justify-center cursor-pointer shrink-0"
               style={{ color: 'var(--text-secondary)' }}
             >
               {isMuted || volume === 0 ? (
@@ -352,9 +402,9 @@ export function NowPlayingBar({
               onChange={(e) => onChangeVolume(Number(e.target.value) / 100)}
               aria-label="Volume"
               aria-valuetext={`${Math.round(effectiveVolume * 100)}%`}
-              className="focus-ring soniq-range w-16 sm:w-20"
+              className="focus-ring soniq-range w-14 sm:w-16"
               style={{
-                background: `linear-gradient(90deg, var(--accent-emerald) ${Math.round(
+                background: `linear-gradient(90deg, var(--accent-dynamic) ${Math.round(
                   effectiveVolume * 100
                 )}%, var(--border-strong) ${Math.round(effectiveVolume * 100)}%)`,
               }}

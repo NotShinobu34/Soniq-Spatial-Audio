@@ -8,6 +8,8 @@ interface FerrofluidCoreProps {
   isPlaying: boolean;
   bpm: number;
   spatialEnabled: boolean;
+  dynamicPrimaryHex: string;
+  dynamicSecondaryHex: string;
   audioBandsRef: MutableRefObject<FrequencyBands>;
   scrollIntensityRef: MutableRefObject<number>;
   reducedMotion: boolean;
@@ -68,6 +70,8 @@ const FRAGMENT_SHADER = /* glsl */ `
   uniform float uTreble;
   uniform float uAudioEnergy;
   uniform float uSpatialActive;
+  uniform vec3 uRimColorA;
+  uniform vec3 uRimColorB;
 
   varying vec3 vNormalWorld;
   varying vec3 vViewDir;
@@ -97,17 +101,17 @@ const FRAGMENT_SHADER = /* glsl */ `
     vec3 lightBase = mix(vec3(0.58, 0.63, 0.72), vec3(0.95, 0.96, 0.99), horizon);
     vec3 chromeBase = mix(darkBase, lightBase, uThemeMix);
 
-    vec3 emerald = vec3(0.063, 0.725, 0.506); // #10B981
-    vec3 violet = vec3(0.545, 0.361, 0.965);  // #8B5CF6
+    vec3 rimA = uRimColorA;
+    vec3 rimB = uRimColorB;
 
     float trebleBoost = clamp(uTreble, 0.0, 1.0);
     float crestGlow = smoothstep(0.015, 0.09, vDisplacement) * (0.4 + uBass * 0.75 + uAudioEnergy * 0.45);
     vec3 color = chromeBase;
     color += vec3(1.0) * keySpec * mix(0.9, 0.75, uThemeMix);
     color += vec3(0.75, 0.82, 0.9) * softSpec * mix(0.18, 0.25, uThemeMix);
-    color += emerald * (rimEmerald * (0.65 + trebleBoost * 1.45 + uAudioEnergy * 0.35) + crestGlow * 0.65);
-    color += violet * (rimViolet * (0.5 + trebleBoost * 1.25 + uSpatialActive * 0.35));
-    color += mix(emerald, violet, 0.35) * fresnel * (0.32 + trebleBoost * 0.6 + uAudioEnergy * 0.25);
+    color += rimA * (rimEmerald * (0.65 + trebleBoost * 1.45 + uAudioEnergy * 0.35) + crestGlow * 0.65);
+    color += rimB * (rimViolet * (0.5 + trebleBoost * 1.25 + uSpatialActive * 0.35));
+    color += mix(rimA, rimB, 0.35) * fresnel * (0.32 + trebleBoost * 0.6 + uAudioEnergy * 0.25);
 
     gl_FragColor = vec4(color, 1.0);
   }
@@ -118,12 +122,24 @@ export function FerrofluidCore({
   isPlaying,
   bpm,
   spatialEnabled,
+  dynamicPrimaryHex,
+  dynamicSecondaryHex,
   audioBandsRef,
   scrollIntensityRef,
   reducedMotion,
 }: FerrofluidCoreProps) {
   const materialRef = useRef<THREE.ShaderMaterial>(null);
   const meshRef = useRef<THREE.Mesh>(null);
+  const targetColorA = useMemo(() => new THREE.Color('#10b981'), []);
+  const targetColorB = useMemo(() => new THREE.Color('#8b5cf6'), []);
+
+  useEffect(() => {
+    targetColorA.set(dynamicPrimaryHex);
+  }, [dynamicPrimaryHex, targetColorA]);
+
+  useEffect(() => {
+    targetColorB.set(dynamicSecondaryHex);
+  }, [dynamicSecondaryHex, targetColorB]);
 
   const geometry = useMemo(() => new THREE.IcosahedronGeometry(0.72, 5), []);
 
@@ -137,6 +153,8 @@ export function FerrofluidCore({
       uThemeMix: { value: themeMixTarget },
       uMotionScale: { value: reducedMotion ? 0.15 : 1.0 },
       uSpatialActive: { value: spatialEnabled ? 1.0 : 0.0 },
+      uRimColorA: { value: new THREE.Color(dynamicPrimaryHex) },
+      uRimColorB: { value: new THREE.Color(dynamicSecondaryHex) },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     []
@@ -194,6 +212,8 @@ export function FerrofluidCore({
       spatialEnabled ? 1.0 : 0.0,
       0.1
     );
+    (mat.uniforms.uRimColorA.value as THREE.Color).lerp(targetColorA, 0.08);
+    (mat.uniforms.uRimColorB.value as THREE.Color).lerp(targetColorB, 0.08);
 
     if (meshRef.current) {
       const kickScale = reducedMotion

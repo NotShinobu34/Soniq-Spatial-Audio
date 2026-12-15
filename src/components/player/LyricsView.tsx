@@ -66,19 +66,19 @@ export function LyricsView({
         <div
           aria-hidden="true"
           className="pointer-events-none absolute -top-20 -left-20 size-72 rounded-full blur-3xl opacity-35 transition-colors duration-700"
-          style={{ backgroundColor: track.accentHex }}
+          style={{ backgroundColor: 'var(--accent-dynamic)' }}
         />
         <div
           aria-hidden="true"
           className="pointer-events-none absolute -bottom-24 -right-16 size-64 rounded-full blur-3xl opacity-25 transition-colors duration-700"
-          style={{ backgroundColor: track.secondaryHex }}
+          style={{ backgroundColor: 'var(--accent-dynamic-secondary)' }}
         />
 
         <div className="relative z-10 space-y-5">
           <div
             className="rounded-2xl p-1 shadow-2xl"
             style={{
-              boxShadow: `0 24px 60px -16px ${track.accentHex}66`,
+              boxShadow: '0 24px 60px -16px var(--accent-dynamic-glow)',
             }}
           >
             <TrackArtwork

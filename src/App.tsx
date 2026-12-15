@@ -3,7 +3,16 @@ import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import Lenis from 'lenis';
 import { AnimatePresence, motion } from 'motion/react';
-import { audioEngine, type EqSettings } from './lib/audioEngine';
+import {
+  audioEngine,
+  DEFAULT_EQ_SETTINGS,
+  type EqSettings,
+} from './lib/audioEngine';
+import {
+  extractDominantAccent,
+  interpolateDynamicAccentCss,
+  type DynamicAccent,
+} from './lib/colorExtractor';
 import {
   createTrackFromLocalFile,
   fetchSyncedLyrics,
@@ -43,9 +52,10 @@ interface PersistedPlayerState {
   queueIds?: TrackId[];
   shuffle?: boolean;
   repeat?: RepeatMode;
+  automixEnabled?: boolean;
   volume?: number;
   spatialEnabled?: boolean;
-  eq?: EqSettings;
+  eq?: Partial<EqSettings>;
 }
 
 function readPersistedLikedIds(): Set<TrackId> {
@@ -142,16 +152,40 @@ export default function App() {
   const [repeat, setRepeat] = useState<RepeatMode>(
     () => initialPlayerState.repeat ?? 'all'
   );
+  const [automixEnabled, setAutomixEnabled] = useState<boolean>(
+    () => initialPlayerState.automixEnabled ?? true
+  );
   const [volume, setVolume] = useState(() =>
     typeof initialPlayerState.volume === 'number'
       ? Math.max(0, Math.min(1, initialPlayerState.volume))
       : 0.72
   );
   const [eq, setEq] = useState<EqSettings>(() => ({
-    lowDb: initialPlayerState.eq?.lowDb ?? 0,
-    midDb: initialPlayerState.eq?.midDb ?? 0,
-    highDb: initialPlayerState.eq?.highDb ?? 0,
+    subBass60:
+      typeof initialPlayerState.eq?.subBass60 === 'number'
+        ? initialPlayerState.eq.subBass60
+        : DEFAULT_EQ_SETTINGS.subBass60,
+    bass230:
+      typeof initialPlayerState.eq?.bass230 === 'number'
+        ? initialPlayerState.eq.bass230
+        : DEFAULT_EQ_SETTINGS.bass230,
+    mid910:
+      typeof initialPlayerState.eq?.mid910 === 'number'
+        ? initialPlayerState.eq.mid910
+        : DEFAULT_EQ_SETTINGS.mid910,
+    presence3k6:
+      typeof initialPlayerState.eq?.presence3k6 === 'number'
+        ? initialPlayerState.eq.presence3k6
+        : DEFAULT_EQ_SETTINGS.presence3k6,
+    brilliance14k:
+      typeof initialPlayerState.eq?.brilliance14k === 'number'
+        ? initialPlayerState.eq.brilliance14k
+        : DEFAULT_EQ_SETTINGS.brilliance14k,
   }));
+  const [dynamicAccent, setDynamicAccent] = useState<DynamicAccent>({
+    primaryHex: '#10B981',
+    secondaryHex: '#8B5CF6',
+  });
   const [isMuted, setIsMuted] = useState(
     () => initialPlayerState.volume === 0
   );
@@ -166,6 +200,8 @@ export default function App() {
     chapter: 0,
   });
   const objectUrlsRef = useRef<string[]>([]);
+  const preloadedForTrackRef = useRef<string | null>(null);
+  const crossfadedForTrackRef = useRef<string | null>(null);
 
   const tracksById = useMemo(
     () => new Map(catalogTracks.map((t) => [t.id, t])),
@@ -336,6 +372,7 @@ export default function App() {
           persistableQueue.length > 0 ? persistableQueue : DEFAULT_QUEUE_IDS,
         shuffle,
         repeat,
+        automixEnabled,
         volume,
         spatialEnabled,
         eq,
@@ -350,12 +387,40 @@ export default function App() {
   }, [
     activePlaylistId,
     activeTrackId,
+    automixEnabled,
     eq,
     queueIds,
     repeat,
     shuffle,
     spatialEnabled,
     volume,
+  ]);
+
+  // Dynamic Album-Art Accent Extraction (16x16 offscreen canvas) -> CSS + 3D rim light
+  useEffect(() => {
+    let cancelled = false;
+    extractDominantAccent(
+      activeTrack.artworkUrl,
+      activeTrack.accentHex,
+      activeTrack.secondaryHex
+    ).then((accent) => {
+      if (cancelled) return;
+      setDynamicAccent(accent);
+      interpolateDynamicAccentCss(
+        accent.primaryHex,
+        accent.secondaryHex,
+        reducedMotion
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeTrack.accentHex,
+    activeTrack.artworkUrl,
+    activeTrack.id,
+    activeTrack.secondaryHex,
+    reducedMotion,
   ]);
 
   // Keep audioEngine gain, EQ & spatial settings synchronized on mount / changes
@@ -515,10 +580,49 @@ export default function App() {
     };
   }, [activeTrack.id, advanceTrackOnEnd]);
 
-  // High-precision playback clock progression (200ms), locked to HTMLAudioElement when streaming
+  // High-precision playback clock (200ms) + Automix (3s Crossfade) & pre-buffering
+  useEffect(() => {
+    preloadedForTrackRef.current = null;
+    crossfadedForTrackRef.current = null;
+  }, [activeTrack.id]);
+
   useEffect(() => {
     if (!isPlaying) return;
     let lastNow = performance.now();
+
+    const maybeTriggerAutomix = (elapsedSec: number): boolean => {
+      if (!automixEnabled || repeat === 'one') return false;
+      const remaining = activeTrack.durationSec - elapsedSec;
+
+      if (
+        remaining <= 9.0 &&
+        remaining > 3.2 &&
+        preloadedForTrackRef.current !== activeTrack.id
+      ) {
+        const upcoming = getNextTrackInQueue(1);
+        if (upcoming && upcoming.id !== activeTrack.id) {
+          preloadedForTrackRef.current = activeTrack.id;
+          audioEngine.preloadNext(upcoming);
+        }
+      }
+
+      if (
+        remaining <= 3.0 &&
+        remaining > 0.15 &&
+        crossfadedForTrackRef.current !== activeTrack.id
+      ) {
+        const upcoming = getNextTrackInQueue(1);
+        if (upcoming && upcoming.id !== activeTrack.id) {
+          crossfadedForTrackRef.current = activeTrack.id;
+          audioEngine.crossfadeTo(upcoming, 3.0);
+          setActiveTrackId(upcoming.id);
+          setCurrentTimeSec(0);
+          return true;
+        }
+      }
+
+      return false;
+    };
 
     const id = window.setInterval(() => {
       const now = performance.now();
@@ -527,12 +631,16 @@ export default function App() {
 
       const mediaTime = audioEngine.getPlaybackTimeSec();
       if (mediaTime !== null) {
+        if (maybeTriggerAutomix(mediaTime)) return;
         setCurrentTimeSec(mediaTime);
         return;
       }
 
       setCurrentTimeSec((prev) => {
         const nextTime = prev + deltaSec;
+        if (maybeTriggerAutomix(nextTime)) {
+          return 0;
+        }
         if (nextTime >= activeTrack.durationSec) {
           advanceTrackOnEnd();
           return 0;
@@ -542,7 +650,15 @@ export default function App() {
     }, 200);
 
     return () => window.clearInterval(id);
-  }, [activeTrack.durationSec, advanceTrackOnEnd, isPlaying]);
+  }, [
+    activeTrack.durationSec,
+    activeTrack.id,
+    advanceTrackOnEnd,
+    automixEnabled,
+    getNextTrackInQueue,
+    isPlaying,
+    repeat,
+  ]);
 
   const handleTogglePlay = useCallback(() => {
     setIsPlaying((prev) => {
@@ -748,6 +864,8 @@ export default function App() {
         isPlaying={isPlaying}
         bpm={activeTrack.bpm}
         spatialEnabled={spatialEnabled}
+        dynamicPrimaryHex={dynamicAccent.primaryHex}
+        dynamicSecondaryHex={dynamicAccent.secondaryHex}
         reducedMotion={reducedMotion}
         isVisible={isVisible}
       />
@@ -832,6 +950,7 @@ export default function App() {
               eq={eq}
               shuffle={shuffle}
               repeat={repeat}
+              automixEnabled={automixEnabled}
               stageMode={stageMode}
               selectedMoodId={selectedMoodId}
               activePlaylistId={activePlaylistId}
@@ -850,6 +969,7 @@ export default function App() {
               onToggleLike={handleToggleLike}
               onToggleShuffle={handleToggleShuffle}
               onCycleRepeat={handleCycleRepeat}
+              onToggleAutomix={() => setAutomixEnabled((prev) => !prev)}
               onToggleSpatial={handleToggleSpatial}
               onToggleStageMode={() => setStageMode((s) => !s)}
               onSetStageMode={setStageMode}

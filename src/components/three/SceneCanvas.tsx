@@ -19,6 +19,8 @@ interface SceneCanvasProps {
   isPlaying: boolean;
   bpm: number;
   spatialEnabled: boolean;
+  dynamicPrimaryHex: string;
+  dynamicSecondaryHex: string;
   reducedMotion: boolean;
   isVisible: boolean;
 }
@@ -106,6 +108,8 @@ export function SceneCanvas({
   isPlaying,
   bpm,
   spatialEnabled,
+  dynamicPrimaryHex,
+  dynamicSecondaryHex,
   reducedMotion,
   isVisible,
 }: SceneCanvasProps) {
@@ -231,6 +235,8 @@ export function SceneCanvas({
             isPlaying={isPlaying}
             bpm={bpm}
             spatialEnabled={spatialEnabled}
+            dynamicPrimaryHex={dynamicPrimaryHex}
+            dynamicSecondaryHex={dynamicSecondaryHex}
             emeraldLightRef={emeraldLightRef}
             violetLightRef={violetLightRef}
             reducedMotion={reducedMotion}
