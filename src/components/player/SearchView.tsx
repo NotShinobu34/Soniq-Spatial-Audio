@@ -243,7 +243,7 @@ export function SearchView({
           />
           <input
             id="player-search-input"
-            type="search"
+            type="text"
             autoComplete="off"
             value={query}
             onFocus={() => {
@@ -289,8 +289,7 @@ export function SearchView({
               id="search-autocomplete-listbox"
               role="region"
               aria-label="Search suggestions"
-              className="absolute left-0 right-0 top-full mt-2 soniq-glass-elevated rounded-2xl border p-3 sm:p-4 shadow-2xl space-y-3 max-h-[70vh] overflow-y-auto"
-              style={{ borderColor: 'var(--border-strong)' }}
+              className="absolute left-0 right-0 top-full mt-2 soniq-popover rounded-2xl p-3 sm:p-4 space-y-3 max-h-[70vh] overflow-y-auto"
             >
               {isSearching && officialResults.length === 0 ? (
                 <div

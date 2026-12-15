@@ -10,6 +10,7 @@ interface KaraokeLyricsListProps {
   playbackTimeRef: RefObject<number>;
   seekVersion: number;
   isPlaying: boolean;
+  isPreviewClip?: boolean;
   lyricsLoading?: boolean;
   reducedMotion: boolean;
   onSeek: (sec: number) => void;
@@ -24,6 +25,7 @@ export function KaraokeLyricsList({
   playbackTimeRef,
   seekVersion,
   isPlaying,
+  isPreviewClip = false,
   lyricsLoading = false,
   reducedMotion,
   onSeek,
@@ -34,7 +36,9 @@ export function KaraokeLyricsList({
   const prevActiveIdxRef = useRef<number>(-1);
 
   const isSynced =
-    lyricsSource !== 'lrclib-plain' && lyricsSource !== 'clashgram-plain';
+    !isPreviewClip &&
+    lyricsSource !== 'lrclib-plain' &&
+    lyricsSource !== 'clashgram-plain';
 
   // Reset cached active row index when track or lyrics change
   useEffect(() => {
@@ -156,11 +160,23 @@ export function KaraokeLyricsList({
 
   return (
     <div
-      className="flex-1 overflow-y-auto py-4 space-y-2 pr-1"
+      className="flex-1 overflow-y-auto py-3 space-y-2 pr-1"
       aria-label={
-        isSynced ? 'Synced karaoke track lyrics' : 'Unsynced track lyrics'
+        isSynced ? 'Synced karaoke track lyrics' : 'Full track lyrics'
       }
     >
+      {isPreviewClip && (
+        <div
+          className="mb-2 px-3 py-2 rounded-xl border text-xs font-medium"
+          style={{
+            backgroundColor: 'var(--bg-pill)',
+            borderColor: 'var(--border-hairline)',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          Playing 30s official preview clip · Full lyrics shown below without intro offset lock.
+        </div>
+      )}
       {lyrics.map((line, i) => {
         if (!isSynced) {
           return (
@@ -169,7 +185,7 @@ export function KaraokeLyricsList({
               className={`font-display leading-relaxed px-3 py-1.5 ${
                 compact ? 'text-sm sm:text-base' : 'text-base sm:text-lg'
               } font-medium`}
-              style={{ color: 'var(--text-secondary)' }}
+              style={{ color: 'var(--text-primary)', opacity: 0.88 }}
             >
               {line.text}
             </p>

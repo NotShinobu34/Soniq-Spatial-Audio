@@ -51,9 +51,11 @@ export function LyricsView({
     );
   }
 
+  const isPreviewClip = track.durationSec <= 35 && track.source === 'itunes';
   const isSyncedSource =
-    track.lyricsSource === 'lrclib-synced' ||
-    track.lyricsSource === 'clashgram-synced';
+    !isPreviewClip &&
+    (track.lyricsSource === 'lrclib-synced' ||
+      track.lyricsSource === 'clashgram-synced');
 
   const headerTitle = lyricsLoading
     ? 'Searching Synced Lyrics…'
@@ -70,14 +72,16 @@ export function LyricsView({
     ? 'MATCHING'
     : track.lyrics.length === 0
     ? 'NO LYRICS'
+    : isPreviewClip
+    ? '30S PREVIEW'
     : isSyncedSource
     ? 'TIME-SYNCED'
-    : 'UNSYNCED';
+    : 'FULL LYRICS';
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 pb-6 items-start">
-      {/* Left: High-Res Album Art + Dynamic Color Glow + Controls */}
-      <div className="lg:col-span-5 soniq-glass rounded-3xl p-5 sm:p-6 relative overflow-hidden">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pb-6 items-start">
+      {/* Left: Album Art (compact below lg so lyrics stay above the fold) + Controls */}
+      <div className="lg:col-span-5 soniq-glass rounded-3xl p-4 sm:p-5 lg:p-6 relative overflow-hidden">
         {/* Dynamic Track Color Glow */}
         <div
           aria-hidden="true"
@@ -90,9 +94,9 @@ export function LyricsView({
           style={{ backgroundColor: 'var(--accent-dynamic-secondary)' }}
         />
 
-        <div className="relative z-10 space-y-5">
+        <div className="relative z-10 flex flex-col sm:flex-row lg:flex-col items-start sm:items-center lg:items-stretch gap-4 sm:gap-5">
           <div
-            className="rounded-2xl p-1 shadow-2xl"
+            className="rounded-2xl p-1 shadow-2xl w-36 sm:w-44 lg:w-full shrink-0"
             style={{
               boxShadow: '0 24px 60px -16px var(--accent-dynamic-glow)',
             }}
@@ -107,94 +111,96 @@ export function LyricsView({
             />
           </div>
 
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span
-                className="font-mono-tabular text-[11px] uppercase px-2.5 py-0.5 rounded-full border"
-                style={{
-                  borderColor: 'rgba(16, 185, 129, 0.35)',
-                  backgroundColor: 'rgba(16, 185, 129, 0.12)',
-                  color: 'var(--accent-emerald-text)',
-                }}
+          <div className="min-w-0 flex-1 space-y-3">
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className="font-mono-tabular text-[11px] uppercase px-2.5 py-0.5 rounded-full border"
+                  style={{
+                    borderColor: 'rgba(16, 185, 129, 0.35)',
+                    backgroundColor: 'rgba(16, 185, 129, 0.12)',
+                    color: 'var(--accent-emerald-text)',
+                  }}
+                >
+                  {track.bitrate}
+                </span>
+                <span
+                  className="font-mono-tabular text-[11px] uppercase px-2.5 py-0.5 rounded-full border"
+                  style={{
+                    borderColor: 'var(--border-hairline)',
+                    backgroundColor: 'var(--bg-pill)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  {track.bpm} BPM · {track.keySignature}
+                </span>
+              </div>
+
+              <h1 className="font-display font-bold text-xl sm:text-2xl lg:text-3xl tracking-tight">
+                {track.title}
+              </h1>
+              <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+                {track.artist} · {track.album}
+              </p>
+              <p
+                className="font-mono-tabular text-xs hidden sm:block"
+                style={{ color: 'var(--text-muted)' }}
               >
-                {track.bitrate}
-              </span>
-              <span
-                className="font-mono-tabular text-[11px] uppercase px-2.5 py-0.5 rounded-full border"
-                style={{
-                  borderColor: 'var(--border-hairline)',
-                  backgroundColor: 'var(--bg-pill)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                {track.bpm} BPM · {track.keySignature}
-              </span>
+                {track.spatialProfile}
+              </p>
             </div>
 
-            <h1 className="font-display font-bold text-2xl sm:text-3xl tracking-tight">
-              {track.title}
-            </h1>
-            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-              {track.artist} · {track.album}
-            </p>
-            <p
-              className="font-mono-tabular text-xs"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              {track.spatialProfile}
-            </p>
-          </div>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={onTogglePlay}
+                className="focus-ring h-11 px-5 rounded-full text-sm font-semibold text-white inline-flex items-center gap-2 transition-transform active:scale-95 cursor-pointer"
+                style={{
+                  background:
+                    'linear-gradient(135deg, var(--accent-emerald) 0%, var(--accent-emerald-deep) 100%)',
+                  boxShadow: '0 8px 24px -6px var(--accent-emerald-glow)',
+                }}
+              >
+                {isPlaying ? (
+                  <>
+                    <Pause className="size-4 fill-current" aria-hidden="true" />
+                    <span>Pause</span>
+                  </>
+                ) : (
+                  <>
+                    <Play
+                      className="size-4 fill-current translate-x-[1px]"
+                      aria-hidden="true"
+                    />
+                    <span>Play</span>
+                  </>
+                )}
+              </button>
 
-          <div className="flex items-center gap-3 pt-1">
-            <button
-              type="button"
-              onClick={onTogglePlay}
-              className="focus-ring h-12 px-6 rounded-full text-sm font-semibold text-white inline-flex items-center gap-2.5 transition-transform active:scale-95 cursor-pointer"
-              style={{
-                background:
-                  'linear-gradient(135deg, var(--accent-emerald) 0%, var(--accent-emerald-deep) 100%)',
-                boxShadow: '0 8px 24px -6px var(--accent-emerald-glow)',
-              }}
-            >
-              {isPlaying ? (
-                <>
-                  <Pause className="size-4 fill-current" aria-hidden="true" />
-                  <span>Pause</span>
-                </>
-              ) : (
-                <>
-                  <Play
-                    className="size-4 fill-current translate-x-[1px]"
-                    aria-hidden="true"
-                  />
-                  <span>Play</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleLike}
-              aria-pressed={isLiked}
-              aria-label={isLiked ? `Unlike ${track.title}` : `Like ${track.title}`}
-              className="focus-ring size-12 rounded-full border inline-flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
-              style={{
-                backgroundColor: 'var(--bg-pill)',
-                borderColor: 'var(--border-hairline)',
-                color: isLiked ? 'var(--accent-emerald)' : 'var(--text-primary)',
-              }}
-            >
-              <Heart
-                className={`size-5 ${isLiked ? 'fill-current' : ''}`}
-                aria-hidden="true"
-              />
-            </button>
+              <button
+                type="button"
+                onClick={onToggleLike}
+                aria-pressed={isLiked}
+                aria-label={isLiked ? `Unlike ${track.title}` : `Like ${track.title}`}
+                className="focus-ring size-11 rounded-full border inline-flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--bg-pill)',
+                  borderColor: 'var(--border-hairline)',
+                  color: isLiked ? 'var(--accent-emerald)' : 'var(--text-primary)',
+                }}
+              >
+                <Heart
+                  className={`size-5 ${isLiked ? 'fill-current' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
       {/* Right: Clean Spotify/LastWave Karaoke Lyrics Panel */}
-      <div className="lg:col-span-7 soniq-glass rounded-3xl p-5 sm:p-7 flex flex-col min-h-[38vh] max-h-[64vh]">
+      <div className="lg:col-span-7 soniq-glass rounded-3xl p-5 sm:p-6 flex flex-col min-h-[38vh] max-h-[62vh]">
         <div
           className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b"
           style={{ borderColor: 'var(--border-hairline)' }}
@@ -238,6 +244,7 @@ export function LyricsView({
           playbackTimeRef={playbackTimeRef}
           seekVersion={seekVersion}
           isPlaying={isPlaying}
+          isPreviewClip={isPreviewClip}
           lyricsLoading={lyricsLoading}
           reducedMotion={reducedMotion}
           onSeek={onSeek}

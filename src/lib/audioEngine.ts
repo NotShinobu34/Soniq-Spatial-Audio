@@ -101,6 +101,7 @@ export class SpatialAudioEngine {
   private onEndedCb: (() => void) | null = null;
   private onDurationCb: ((durationSec: number) => void) | null = null;
   private onPlaybackErrorCb: ((track: Track | null) => void) | null = null;
+  private onPreviewFallbackCb: ((track: Track | null) => void) | null = null;
 
   private constructor() {}
 
@@ -302,6 +303,7 @@ export class SpatialAudioEngine {
           failedTrack?.previewUrl &&
           failedTrack.previewUrl !== failedUrl
         ) {
+          this.onPreviewFallbackCb?.(failedTrack);
           this.playDeckUrl(deck, failedTrack, failedTrack.previewUrl, false);
           return;
         }
@@ -487,6 +489,7 @@ export class SpatialAudioEngine {
         const name = err instanceof Error ? err.name : '';
         if (name === 'AbortError') return;
         if (track.previewUrl && track.previewUrl !== url) {
+          this.onPreviewFallbackCb?.(track);
           this.playDeckUrl(deck, track, track.previewUrl, false);
           return;
         }
@@ -630,6 +633,10 @@ export class SpatialAudioEngine {
 
   public setOnPlaybackError(cb: ((track: Track | null) => void) | null): void {
     this.onPlaybackErrorCb = cb;
+  }
+
+  public setOnPreviewFallback(cb: ((track: Track | null) => void) | null): void {
+    this.onPreviewFallbackCb = cb;
   }
 
   /**

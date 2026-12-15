@@ -60,8 +60,7 @@ export function QueueDrawer({
         aria-label="Play Queue"
       >
         <div
-          className="soniq-glass-elevated rounded-3xl flex-1 min-h-0 flex flex-col overflow-hidden border shadow-2xl"
-          style={{ borderColor: 'var(--border-strong)' }}
+          className="soniq-popover rounded-3xl flex-1 min-h-0 flex flex-col overflow-hidden"
         >
           {/* Drawer Header with Now Playing Accent Glow */}
           <div

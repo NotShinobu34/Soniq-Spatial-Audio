@@ -148,6 +148,9 @@ export function StageModeOverlay({
               playbackTimeRef={playbackTimeRef}
               seekVersion={seekVersion}
               isPlaying={isPlaying}
+              isPreviewClip={
+                track.durationSec <= 35 && track.source === 'itunes'
+              }
               lyricsLoading={lyricsLoading}
               reducedMotion={reducedMotion}
               onSeek={onSeek}

@@ -121,12 +121,11 @@ export function AddToPlaylistMenu({
           role="menu"
           aria-label={`Save ${track.title} to playlist`}
           onClick={(e) => e.stopPropagation()}
-          className="fixed z-50 w-60 soniq-glass-elevated rounded-2xl p-2 border shadow-2xl space-y-1"
+          className="fixed z-50 w-60 soniq-popover rounded-2xl p-2 space-y-1"
           style={{
             top: menuPos.top,
             bottom: menuPos.bottom,
             right: menuPos.right,
-            borderColor: 'var(--border-strong)',
           }}
         >
           <div

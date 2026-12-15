@@ -128,8 +128,7 @@ export function EqDrawer({
     <div
       role="dialog"
       aria-label="5-Band Parametric Equalizer"
-      className="absolute bottom-full right-0 mb-3 z-40 w-[min(94vw,470px)] soniq-glass-elevated rounded-3xl p-4 sm:p-5 border shadow-2xl"
-      style={{ borderColor: 'var(--border-strong)' }}
+      className="absolute bottom-full right-0 mb-3 z-40 w-[min(94vw,470px)] soniq-popover rounded-3xl p-4 sm:p-5"
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2 mb-4">
@@ -155,7 +154,7 @@ export function EqDrawer({
               className="font-mono-tabular text-[11px] mt-1 truncate"
               style={{ color: 'var(--text-muted)' }}
             >
-              60Hz – 14kHz Web Audio BiquadFilter chain
+              60Hz–14kHz Parametric Filter Bank
             </p>
           </div>
         </div>

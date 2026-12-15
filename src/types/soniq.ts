@@ -46,7 +46,7 @@ export interface Track {
   coverGradient: string;
   artworkUrl?: string;
   previewUrl?: string;
-  source?: 'itunes' | 'local' | 'studio';
+  source?: 'itunes' | 'audius' | 'saavn' | 'local' | 'studio';
   lyricsSource?: LyricsSource;
   keySignature: string;
   audioUrl?: string;

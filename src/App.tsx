@@ -16,6 +16,7 @@ import {
 import { fetchSyncedLyrics } from './lib/lyricsService';
 import {
   createTrackFromLocalFile,
+  fetchCuratedPlaylistTracks,
   fetchTrendingTracks,
   resolveOfficialAudioStream,
 } from './lib/musicService';
@@ -230,6 +231,9 @@ export default function App() {
   const [playlistTrackOverrides, setPlaylistTrackOverrides] = useState<
     Record<PlaylistId, TrackId[]>
   >(() => readPersistedPlaylistTrackOverrides());
+  const [curatedTrackIdsByPlaylist, setCuratedTrackIdsByPlaylist] = useState<
+    Record<PlaylistId, TrackId[]>
+  >({});
 
   const [selectedMoodId, setSelectedMoodId] =
     useState<MoodPromptId>('deep-focus');
@@ -334,10 +338,13 @@ export default function App() {
   const playlists = useMemo<Playlist[]>(() => {
     const builtIns = PLAYLISTS.map((pl) => ({
       ...pl,
-      trackIds: playlistTrackOverrides[pl.id] ?? pl.trackIds,
+      trackIds:
+        playlistTrackOverrides[pl.id] ??
+        curatedTrackIdsByPlaylist[pl.id] ??
+        pl.trackIds,
     }));
     return [...builtIns, ...customPlaylists];
-  }, [customPlaylists, playlistTrackOverrides]);
+  }, [curatedTrackIdsByPlaylist, customPlaylists, playlistTrackOverrides]);
 
   const upNextTracks = useMemo<Track[]>(() => {
     const idx = activeTrackId ? queueIds.indexOf(activeTrackId) : -1;
@@ -404,6 +411,37 @@ export default function App() {
         if (!controller.signal.aborted) {
           setIsLoadingTrending(false);
         }
+      });
+
+    return () => controller.abort();
+  }, [registerTracks]);
+
+  // Populate the 4 built-in curated playlists with genre-matched full tracks
+  useEffect(() => {
+    const controller = new AbortController();
+    Promise.all(
+      PLAYLISTS.map(async (pl) => {
+        const tracks = await fetchCuratedPlaylistTracks(pl.id, controller.signal);
+        return { id: pl.id, tracks };
+      })
+    )
+      .then((results) => {
+        if (controller.signal.aborted) return;
+        const allIncoming: Track[] = [];
+        const idMap: Record<PlaylistId, TrackId[]> = {};
+        for (const item of results) {
+          if (item.tracks.length > 0) {
+            allIncoming.push(...item.tracks);
+            idMap[item.id] = item.tracks.map((t) => t.id);
+          }
+        }
+        if (allIncoming.length > 0) {
+          registerTracks(allIncoming);
+          setCuratedTrackIdsByPlaylist(idMap);
+        }
+      })
+      .catch(() => {
+        // Offline / transient network error
       });
 
     return () => controller.abort();
@@ -740,7 +778,7 @@ export default function App() {
       const reqId = playRequestIdRef.current;
 
       void resolveOfficialAudioStream(track, 2500).then(
-        ({ streamUrl, isFullStream }) => {
+        ({ streamUrl, isFullStream, durationSec, bitrate }) => {
           if (playRequestIdRef.current !== reqId) return;
           if (!streamUrl) {
             audioEngine.stop();
@@ -754,9 +792,15 @@ export default function App() {
           const resolvedTrack: Track = {
             ...track,
             audioUrl: streamUrl,
-            bitrate: isFullStream
-              ? 'FULL OFFICIAL STREAM'
-              : 'OFFICIAL 30S PREVIEW',
+            durationSec: durationSec ?? track.durationSec,
+            source: isFullStream
+              ? track.source === 'itunes'
+                ? 'saavn'
+                : track.source
+              : 'itunes',
+            bitrate:
+              bitrate ??
+              (isFullStream ? 'FULL OFFICIAL STREAM' : 'OFFICIAL 30S PREVIEW'),
           };
 
           setCatalogTracks((prev) =>
@@ -816,6 +860,22 @@ export default function App() {
       );
     });
     audioEngine.setOnEnded(advanceTrackOnEnd);
+    audioEngine.setOnPreviewFallback((failedTrack) => {
+      if (!failedTrack) return;
+      const downgraded: Track = {
+        ...failedTrack,
+        durationSec: 30,
+        source: 'itunes',
+        bitrate: 'OFFICIAL 30S PREVIEW',
+        audioUrl: failedTrack.previewUrl ?? failedTrack.audioUrl,
+      };
+      setCatalogTracks((prev) =>
+        prev.map((t) => (t.id === failedTrack.id ? downgraded : t))
+      );
+      setTrendingTracks((prev) =>
+        prev.map((t) => (t.id === failedTrack.id ? downgraded : t))
+      );
+    });
     audioEngine.setOnPlaybackError((failedTrack) => {
       setIsPlaying(false);
       showNotice(
@@ -828,6 +888,7 @@ export default function App() {
     return () => {
       audioEngine.setOnDurationChange(null);
       audioEngine.setOnEnded(null);
+      audioEngine.setOnPreviewFallback(null);
       audioEngine.setOnPlaybackError(null);
     };
   }, [activeTrack, advanceTrackOnEnd, showNotice]);
@@ -842,7 +903,9 @@ export default function App() {
     if (!isPlaying || !activeTrack) return;
 
     const maybeTriggerAutomix = (elapsedSec: number): boolean => {
-      if (!automixEnabled || repeat === 'one') return false;
+      if (!automixEnabled || repeat === 'one' || activeTrack.durationSec <= 45) {
+        return false;
+      }
       const remaining = activeTrack.durationSec - elapsedSec;
 
       if (

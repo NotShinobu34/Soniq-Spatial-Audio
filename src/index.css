@@ -12,7 +12,8 @@
   --bg-canvas: #070709;
   --bg-surface: rgba(15, 15, 20, 0.92);
   --bg-surface-elevated: rgba(15, 15, 20, 0.92);
-  --bg-dock: rgba(15, 15, 20, 0.82);
+  --bg-popover: rgba(13, 14, 20, 0.98);
+  --bg-dock: rgba(15, 15, 20, 0.84);
   --bg-pill: rgba(255, 255, 255, 0.06);
   --bg-pill-hover: rgba(255, 255, 255, 0.11);
   --text-primary: #f4f4f6;
@@ -42,7 +43,8 @@
   --bg-canvas: #f5f6f8;
   --bg-surface: rgba(255, 255, 255, 0.94);
   --bg-surface-elevated: rgba(255, 255, 255, 0.94);
-  --bg-dock: rgba(255, 255, 255, 0.86);
+  --bg-popover: rgba(255, 255, 255, 0.98);
+  --bg-dock: rgba(255, 255, 255, 0.88);
   --bg-pill: rgba(15, 23, 42, 0.05);
   --bg-pill-hover: rgba(15, 23, 42, 0.09);
   --text-primary: #0f172a;
@@ -120,6 +122,13 @@ body {
   background-color: var(--bg-dock);
   backdrop-filter: blur(22px);
   -webkit-backdrop-filter: blur(22px);
+}
+
+/* High-opacity solid surface for popovers/dropdowns to prevent bleed-through */
+.soniq-popover {
+  background-color: var(--bg-popover);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-card);
 }
 
 /* Cursor-tracking radial spotlight border & inner sheen */
@@ -307,37 +316,36 @@ body {
 
 /* Zero-re-render Karaoke lyric line transitions driven via data-active + rAF */
 .karaoke-lyric-row {
-  opacity: 0.4;
-  filter: blur(0.6px);
+  opacity: 0.64;
   background-color: transparent;
   border: 1px solid transparent;
-  transition: opacity 260ms ease, filter 260ms ease, background-color 260ms ease, border-color 260ms ease;
+  border-left-width: 3px;
+  transition: opacity 220ms ease, background-color 220ms ease, border-color 220ms ease, transform 220ms ease;
 }
 
 .karaoke-lyric-row:hover,
 .karaoke-lyric-row:focus-visible {
-  opacity: 0.85;
-  filter: none;
+  opacity: 0.96;
+  background-color: var(--bg-pill);
 }
 
 .karaoke-lyric-row[data-active="true"] {
   opacity: 1;
-  filter: none;
-  background-color: rgba(16, 185, 129, 0.16);
-  border-color: var(--accent-dynamic);
+  background-color: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.32);
+  border-left-color: var(--accent-dynamic);
 }
 
 .karaoke-lyric-row .karaoke-lyric-text {
   color: var(--text-secondary);
-  transition: color 240ms ease, font-size 240ms ease, text-shadow 240ms ease;
+  transition: color 220ms ease, font-size 220ms ease;
 }
 
 .karaoke-lyric-row[data-active="true"] .karaoke-lyric-text {
   color: var(--text-primary);
   font-weight: 700;
   font-size: 1.25rem;
-  line-height: 1.35;
-  text-shadow: 0 0 24px var(--accent-dynamic-glow);
+  line-height: 1.38;
 }
 
 .karaoke-lyric-row[data-compact="true"][data-active="true"] .karaoke-lyric-text {
