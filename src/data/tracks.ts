@@ -22,14 +22,7 @@ export const TRACKS: Track[] = [
       'spatial-drift': 84,
       'kinetic-drive': 48,
     },
-    lyrics: [
-      { time: 0, text: 'City glass reflects the sodium glow' },
-      { time: 12, text: 'Tape hiss settling beneath the midnight rain' },
-      { time: 24, text: 'Every keystroke finds a steady pulse' },
-      { time: 38, text: 'Warm harmonics drifting through the quiet room' },
-      { time: 54, text: 'Sub-bass breathing in the spaces between thoughts' },
-      { time: 72, text: 'Hold the cadence till the horizon clears' },
-    ],
+    lyrics: [],
   },
   {
     id: 'cyberpunk-synth',
@@ -52,14 +45,7 @@ export const TRACKS: Track[] = [
       'deep-focus': 64,
       'analog-warmth': 41,
     },
-    lyrics: [
-      { time: 0, text: 'Neon skyline fractured across liquid chrome' },
-      { time: 14, text: 'Signal locked at one-twenty-four beats' },
-      { time: 28, text: 'Arpeggios climbing through the orbital dome' },
-      { time: 44, text: 'Laser reflections bending around the glass' },
-      { time: 60, text: 'Velocity rising through the midnight grid' },
-      { time: 78, text: 'Pure phase alignment until dawn' },
-    ],
+    lyrics: [],
   },
   {
     id: 'acoustic-rain',
@@ -82,13 +68,7 @@ export const TRACKS: Track[] = [
       'deep-focus': 87,
       'kinetic-drive': 32,
     },
-    lyrics: [
-      { time: 0, text: 'Soft rain tapping on cedar and glass' },
-      { time: 15, text: 'Resonant strings blooming in open air' },
-      { time: 30, text: 'Binaural canopy surrounding the room' },
-      { time: 48, text: 'Gentle overtones dissolving into mist' },
-      { time: 64, text: 'Stillness carved inside twenty-four bits' },
-    ],
+    lyrics: [],
   },
   {
     id: 'velvet-terminal',
@@ -111,12 +91,7 @@ export const TRACKS: Track[] = [
       'spatial-drift': 79,
       'kinetic-drive': 52,
     },
-    lyrics: [
-      { time: 0, text: 'Amber cursor blinking in the quiet dark' },
-      { time: 14, text: 'Soft Rhodes chords softening the screen glow' },
-      { time: 30, text: 'Clean logic flowing bar by bar' },
-      { time: 48, text: 'Low-pass warmth cradling every thought' },
-    ],
+    lyrics: [],
   },
   {
     id: 'obsidian-pulse',
@@ -139,12 +114,7 @@ export const TRACKS: Track[] = [
       'deep-focus': 58,
       'analog-warmth': 36,
     },
-    lyrics: [
-      { time: 0, text: 'Deep sub-bass trembling beneath obsidian' },
-      { time: 16, text: 'Precision hats slicing through the haze' },
-      { time: 32, text: 'Locked in orbit around the center core' },
-      { time: 50, text: 'Kinetic tension released on the four' },
-    ],
+    lyrics: [],
   },
   {
     id: 'glass-horizon',
@@ -167,12 +137,7 @@ export const TRACKS: Track[] = [
       'analog-warmth': 85,
       'kinetic-drive': 44,
     },
-    lyrics: [
-      { time: 0, text: 'Light refracting through liquid crystal' },
-      { time: 18, text: 'Wide azimuth trails sweeping across the stage' },
-      { time: 36, text: 'Suspended chords hanging in zero gravity' },
-      { time: 54, text: 'A crystalline echo fading slowly home' },
-    ],
+    lyrics: [],
   },
   {
     id: 'aurora-submerged',
@@ -195,12 +160,7 @@ export const TRACKS: Track[] = [
       'deep-focus': 93,
       'kinetic-drive': 35,
     },
-    lyrics: [
-      { time: 0, text: 'Emerald ribbons beneath frozen water' },
-      { time: 16, text: 'Harmonic waves unfolding in slow motion' },
-      { time: 34, text: 'Deep resonance ringing across the valley' },
-      { time: 52, text: 'Weightless calm in high resolution' },
-    ],
+    lyrics: [],
   },
   {
     id: 'binaural-cedar',
@@ -223,12 +183,7 @@ export const TRACKS: Track[] = [
       'spatial-drift': 86,
       'kinetic-drive': 30,
     },
-    lyrics: [
-      { time: 0, text: 'Warm felt hammers brushing cedar strings' },
-      { time: 15, text: 'Analog dusk settling over the room' },
-      { time: 32, text: 'Every transient intact without compression' },
-      { time: 48, text: 'Quiet breathing at the edge of sleep' },
-    ],
+    lyrics: [],
   },
   {
     id: 'chrome-velodrome',
@@ -251,12 +206,7 @@ export const TRACKS: Track[] = [
       'deep-focus': 60,
       'analog-warmth': 38,
     },
-    lyrics: [
-      { time: 0, text: 'Banking hard into the neon curve' },
-      { time: 12, text: 'Synth brass flashing like sodium lamps' },
-      { time: 26, text: 'Sub-bass locked to the tarmac line' },
-      { time: 42, text: 'Full throttle through the midnight loop' },
-    ],
+    lyrics: [],
   },
   {
     id: 'solar-ember',
@@ -279,12 +229,7 @@ export const TRACKS: Track[] = [
       'spatial-drift': 91,
       'kinetic-drive': 42,
     },
-    lyrics: [
-      { time: 0, text: 'First light grazing the alabaster vinyl' },
-      { time: 16, text: 'Strings rising like dust in morning sun' },
-      { time: 32, text: 'Clear harmonic air across the hall' },
-      { time: 50, text: 'Every frequency balanced in golden warmth' },
-    ],
+    lyrics: [],
   },
 ];
 

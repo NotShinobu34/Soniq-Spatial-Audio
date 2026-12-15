@@ -193,6 +193,7 @@ export function WebPlayerShell({
           currentTimeSec={currentTimeSec}
           isPlaying={isPlaying}
           spatialEnabled={spatialEnabled}
+          lyricsLoading={lyricsLoading}
           theme={theme}
           reducedMotion={reducedMotion}
           onSeek={onScrub}

@@ -1,7 +1,6 @@
-import type { LyricLine, MoodPromptId, Track } from '../types/soniq';
+import type { MoodPromptId, Track } from '../types/soniq';
 
 const ITUNES_API_BASE = 'https://itunes.apple.com/search';
-const LRCLIB_API_BASE = 'https://lrclib.net/api';
 
 const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
@@ -80,20 +79,6 @@ interface InvidiousVideoResponse {
   adaptiveFormats?: InvidiousAdaptiveFormat[];
 }
 
-interface LrcLibRecord {
-  id?: number;
-  trackName?: string;
-  artistName?: string;
-  duration?: number;
-  syncedLyrics?: string | null;
-  plainLyrics?: string | null;
-}
-
-export interface LyricsLookupResult {
-  lines: LyricLine[];
-  source: 'lrclib-synced' | 'lrclib-plain' | 'none';
-}
-
 const COVER_PALETTES = [
   {
     accentHex: '#10B981',
@@ -122,7 +107,6 @@ const COVER_PALETTES = [
   },
 ];
 
-const lyricsCache = new Map<string, LyricsLookupResult>();
 const resolvedStreamCache = new Map<string, string>();
 
 function hashIndex(input: string, mod: number): number {
@@ -263,14 +247,10 @@ function mapItunesItem(item: ItunesSongItem): Track | null {
     artworkUrl,
     previewUrl: item.previewUrl,
     source: 'itunes',
-    lyricsSource: 'studio',
     keySignature: 'Studio Master',
     audioUrl: item.previewUrl,
     moodAffinity: inferMoodAffinity(genre),
-    lyrics: [
-      { time: 0, text: `${title} — ${artist}` },
-      { time: 8, text: 'Syncing official timestamps via LRCLIB...' },
-    ],
+    lyrics: [],
   };
 }
 
@@ -478,142 +458,6 @@ export async function resolveOfficialAudioStream(
   return { streamUrl: fallbackPreview, isFullStream: false };
 }
 
-const LRC_TIMESTAMP_RE = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
-
-/**
- * Parses standard LRC `[mm:ss.xx]` or `[mm:ss.xxx]` lines into sorted `{ time, text }[]`.
- */
-export function parseLrcTimestamps(lrcText: string): LyricLine[] {
-  const parsed: LyricLine[] = [];
-  const rawLines = lrcText.split(/\r?\n/);
-
-  for (const rawLine of rawLines) {
-    LRC_TIMESTAMP_RE.lastIndex = 0;
-    const timestamps: number[] = [];
-    let match: RegExpExecArray | null;
-
-    while ((match = LRC_TIMESTAMP_RE.exec(rawLine)) !== null) {
-      const mins = Number(match[1]);
-      const secs = Number(match[2]);
-      const fracRaw = match[3] ?? '0';
-      const frac = Number(fracRaw) / Math.pow(10, fracRaw.length);
-      timestamps.push(mins * 60 + secs + frac);
-    }
-
-    if (timestamps.length === 0) continue;
-
-    const text = rawLine.replace(LRC_TIMESTAMP_RE, '').trim();
-    if (!text) continue;
-
-    for (const time of timestamps) {
-      parsed.push({ time, text });
-    }
-  }
-
-  return parsed.sort((a, b) => a.time - b.time);
-}
-
-function mapPlainLyricsToTimed(
-  plainLyrics: string,
-  durationSec: number
-): LyricLine[] {
-  const lines = plainLyrics
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return [];
-  const totalSpan = Math.max(30, durationSec * 0.88);
-  const step = totalSpan / lines.length;
-  return lines.map((text, idx) => ({
-    time: Number((idx * step).toFixed(2)),
-    text,
-  }));
-}
-
-export async function fetchSyncedLyrics(
-  title: string,
-  artist: string,
-  durationSec = 210,
-  signal?: AbortSignal
-): Promise<LyricsLookupResult> {
-  const cleanTitle = title.trim();
-  const cleanArtist = artist.trim();
-  const cacheKey = `${cleanTitle.toLowerCase()}::${cleanArtist.toLowerCase()}`;
-
-  const cached = lyricsCache.get(cacheKey);
-  if (cached) return cached;
-
-  try {
-    const getUrl = `${LRCLIB_API_BASE}/get?track_name=${encodeURIComponent(
-      cleanTitle
-    )}&artist_name=${encodeURIComponent(cleanArtist)}`;
-    const getRes = await fetch(getUrl, { signal });
-
-    if (getRes.ok) {
-      const record = (await getRes.json()) as LrcLibRecord;
-      if (record.syncedLyrics) {
-        const lines = parseLrcTimestamps(record.syncedLyrics);
-        if (lines.length > 0) {
-          const result: LyricsLookupResult = { lines, source: 'lrclib-synced' };
-          lyricsCache.set(cacheKey, result);
-          return result;
-        }
-      }
-      if (record.plainLyrics) {
-        const lines = mapPlainLyricsToTimed(record.plainLyrics, durationSec);
-        if (lines.length > 0) {
-          const result: LyricsLookupResult = { lines, source: 'lrclib-plain' };
-          lyricsCache.set(cacheKey, result);
-          return result;
-        }
-      }
-    }
-
-    const searchUrl = `${LRCLIB_API_BASE}/search?q=${encodeURIComponent(
-      `${cleanTitle} ${cleanArtist}`
-    )}`;
-    const searchRes = await fetch(searchUrl, { signal });
-    if (searchRes.ok) {
-      const records = (await searchRes.json()) as LrcLibRecord[];
-      if (Array.isArray(records) && records.length > 0) {
-        const syncedCandidate = records.find((r) => Boolean(r.syncedLyrics));
-        if (syncedCandidate?.syncedLyrics) {
-          const lines = parseLrcTimestamps(syncedCandidate.syncedLyrics);
-          if (lines.length > 0) {
-            const result: LyricsLookupResult = {
-              lines,
-              source: 'lrclib-synced',
-            };
-            lyricsCache.set(cacheKey, result);
-            return result;
-          }
-        }
-        const plainCandidate = records.find((r) => Boolean(r.plainLyrics));
-        if (plainCandidate?.plainLyrics) {
-          const lines = mapPlainLyricsToTimed(
-            plainCandidate.plainLyrics,
-            durationSec
-          );
-          if (lines.length > 0) {
-            const result: LyricsLookupResult = {
-              lines,
-              source: 'lrclib-plain',
-            };
-            lyricsCache.set(cacheKey, result);
-            return result;
-          }
-        }
-      }
-    }
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw err;
-    }
-  }
-
-  return { lines: [], source: 'none' };
-}
-
 export function createTrackFromLocalFile(file: File): Track {
   const objectUrl = URL.createObjectURL(file);
   const baseName = file.name.replace(/\.[^.]+$/, '').trim() || 'Local Track';
@@ -648,7 +492,6 @@ export function createTrackFromLocalFile(file: File): Track {
     secondaryHex: palette.secondaryHex,
     coverGradient: palette.gradient,
     source: 'local',
-    lyricsSource: 'studio',
     keySignature: 'Native PCM',
     audioUrl: objectUrl,
     moodAffinity: {
@@ -657,9 +500,6 @@ export function createTrackFromLocalFile(file: File): Track {
       'spatial-drift': 90,
       'kinetic-drive': 80,
     },
-    lyrics: [
-      { time: 0, text: `${title} — ${artist}` },
-      { time: 8, text: 'Searching LRCLIB for millisecond-synced lyrics...' },
-    ],
+    lyrics: [],
   };
 }

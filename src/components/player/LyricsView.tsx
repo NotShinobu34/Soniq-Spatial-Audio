@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef } from 'react';
 import { Disc3, Heart, Pause, Play, Sparkles } from 'lucide-react';
 import type { Track } from '../../types/soniq';
+import { KaraokeLyricsList } from './KaraokeLyricsList';
 import { TrackArtwork } from './TrackArtwork';
 
 interface LyricsViewProps {
@@ -15,17 +15,6 @@ interface LyricsViewProps {
   onSeek: (sec: number) => void;
 }
 
-function formatLyricMs(sec: number): string {
-  const clamped = Math.max(0, sec);
-  const mins = Math.floor(clamped / 60);
-  const wholeSec = Math.floor(clamped % 60);
-  const millis = Math.floor((clamped % 1) * 1000);
-  return `${mins}:${String(wholeSec).padStart(2, '0')}.${String(millis).padStart(
-    3,
-    '0'
-  )}`;
-}
-
 export function LyricsView({
   track,
   currentTimeSec,
@@ -37,28 +26,6 @@ export function LyricsView({
   onToggleLike,
   onSeek,
 }: LyricsViewProps) {
-  const activeLineRef = useRef<HTMLButtonElement>(null);
-
-  const activeLineIndex = useMemo(() => {
-    if (!track) return 0;
-    let idx = 0;
-    for (let i = 0; i < track.lyrics.length; i++) {
-      if (currentTimeSec >= track.lyrics[i].time) {
-        idx = i;
-      }
-    }
-    return idx;
-  }, [currentTimeSec, track]);
-
-  useEffect(() => {
-    const el = activeLineRef.current;
-    if (!el) return;
-    el.scrollIntoView({
-      block: 'center',
-      behavior: reducedMotion ? 'auto' : 'smooth',
-    });
-  }, [activeLineIndex, reducedMotion]);
-
   if (!track) {
     return (
       <div className="soniq-glass rounded-3xl p-8 sm:p-12 text-center space-y-3">
@@ -74,12 +41,35 @@ export function LyricsView({
           className="text-sm max-w-md mx-auto"
           style={{ color: 'var(--text-secondary)' }}
         >
-          Select a stream from Home or Search, or import a local MP3, WAV, or
-          FLAC file in Your Library to view millisecond-synced LRCLIB lyrics.
+          Select a song from Home or Search, or import a local MP3, WAV, or FLAC
+          file in Your Library to view synced karaoke lyrics.
         </p>
       </div>
     );
   }
+
+  const isSyncedSource =
+    track.lyricsSource === 'lrclib-synced' ||
+    track.lyricsSource === 'clashgram-synced';
+
+  const headerTitle = lyricsLoading
+    ? 'Searching Synced Lyrics…'
+    : track.lyricsSource === 'lrclib-synced'
+    ? 'Karaoke Lyrics · LRCLIB'
+    : track.lyricsSource === 'clashgram-synced'
+    ? 'Karaoke Lyrics · LastWave'
+    : track.lyricsSource === 'lrclib-plain' ||
+      track.lyricsSource === 'clashgram-plain'
+    ? 'Lyrics · Plain Text'
+    : 'Karaoke Lyrics';
+
+  const statusBadge = lyricsLoading
+    ? 'MATCHING'
+    : track.lyrics.length === 0
+    ? 'NO LYRICS'
+    : isSyncedSource
+    ? 'TIME-SYNCED'
+    : 'UNSYNCED';
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 pb-6 items-start">
@@ -200,8 +190,8 @@ export function LyricsView({
         </div>
       </div>
 
-      {/* Right: Scrollable Millisecond-Synced Lyrics Panel */}
-      <div className="lg:col-span-7 soniq-glass rounded-3xl p-5 sm:p-7 flex flex-col max-h-[64vh]">
+      {/* Right: Clean Spotify/LastWave Karaoke Lyrics Panel */}
+      <div className="lg:col-span-7 soniq-glass rounded-3xl p-5 sm:p-7 flex flex-col min-h-[38vh] max-h-[64vh]">
         <div
           className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b"
           style={{ borderColor: 'var(--border-hairline)' }}
@@ -213,23 +203,19 @@ export function LyricsView({
               aria-hidden="true"
             />
             <span className="font-display font-semibold text-base">
-              Now Playing ·{' '}
-              {lyricsLoading
-                ? 'Fetching LRCLIB Lyrics...'
-                : track.lyricsSource === 'lrclib-synced'
-                ? 'LRCLIB Synced'
-                : track.lyricsSource === 'lrclib-plain'
-                ? 'LRCLIB Lyrics'
-                : 'Synced Lyrics'}
+              {headerTitle}
             </span>
           </div>
 
           <div
-            className="inline-flex items-center gap-1.5 font-mono-tabular text-xs px-2.5 py-1 rounded-full border"
+            className="inline-flex items-center gap-1.5 font-mono-tabular text-[11px] uppercase tracking-wider px-2.5 py-1 rounded-full border"
             style={{
               borderColor: 'var(--border-hairline)',
               backgroundColor: 'var(--bg-pill)',
-              color: 'var(--accent-emerald-text)',
+              color:
+                isSyncedSource && track.lyrics.length > 0
+                  ? 'var(--accent-emerald-text)'
+                  : 'var(--text-secondary)',
             }}
           >
             <Disc3
@@ -238,63 +224,19 @@ export function LyricsView({
               }`}
               aria-hidden="true"
             />
-            <span>{formatLyricMs(currentTimeSec)}</span>
+            <span>{statusBadge}</span>
           </div>
         </div>
 
-        <div
-          className="flex-1 overflow-y-auto py-4 space-y-2.5 pr-1"
-          aria-label="Millisecond-synced track lyrics"
-        >
-          {track.lyrics.map((line, i) => {
-            const isActive = i === activeLineIndex;
-            const isPast = i < activeLineIndex;
-
-            return (
-              <button
-                key={`${track.id}-${i}-${line.time}`}
-                ref={isActive ? activeLineRef : undefined}
-                type="button"
-                onClick={() => onSeek(line.time)}
-                className="focus-ring w-full text-left px-3.5 py-3 rounded-2xl transition-all duration-200 flex items-baseline gap-3.5 cursor-pointer"
-                style={{
-                  backgroundColor: isActive
-                    ? 'rgba(16, 185, 129, 0.14)'
-                    : 'transparent',
-                  border: isActive
-                    ? '1px solid rgba(16, 185, 129, 0.35)'
-                    : '1px solid transparent',
-                  opacity: isActive ? 1 : isPast ? 0.68 : 0.48,
-                }}
-              >
-                <span
-                  className="font-mono-tabular text-[11px] shrink-0"
-                  style={{
-                    color: isActive
-                      ? 'var(--accent-emerald-text)'
-                      : 'var(--text-muted)',
-                  }}
-                >
-                  {formatLyricMs(line.time)}
-                </span>
-                <span
-                  className={`font-display leading-snug transition-all duration-200 ${
-                    isActive
-                      ? 'text-lg sm:text-xl font-bold'
-                      : 'text-sm sm:text-base font-medium'
-                  }`}
-                  style={{
-                    color: isActive
-                      ? 'var(--text-primary)'
-                      : 'var(--text-secondary)',
-                  }}
-                >
-                  {line.text}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        <KaraokeLyricsList
+          trackId={track.id}
+          lyrics={track.lyrics}
+          lyricsSource={track.lyricsSource}
+          currentTimeSec={currentTimeSec}
+          lyricsLoading={lyricsLoading}
+          reducedMotion={reducedMotion}
+          onSeek={onSeek}
+        />
       </div>
     </div>
   );

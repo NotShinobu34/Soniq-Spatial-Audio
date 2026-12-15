@@ -13,9 +13,9 @@ import {
   interpolateDynamicAccentCss,
   type DynamicAccent,
 } from './lib/colorExtractor';
+import { fetchSyncedLyrics } from './lib/lyricsService';
 import {
   createTrackFromLocalFile,
-  fetchSyncedLyrics,
   fetchTrendingTracks,
   resolveOfficialAudioStream,
 } from './lib/musicService';
@@ -282,16 +282,13 @@ export default function App() {
     return () => controller.abort();
   }, [registerTracks]);
 
-  // Fetch millisecond-synced lyrics from LRCLIB whenever activeTrack changes
+  // Fetch 3-step synced/plain lyrics (LRCLIB -> Clashgram -> LRCLIB search) whenever activeTrack changes
   useEffect(() => {
     if (!activeTrack) {
       setLyricsLoading(false);
       return;
     }
-    if (
-      activeTrack.lyricsSource === 'lrclib-synced' ||
-      activeTrack.lyricsSource === 'lrclib-plain'
-    ) {
+    if (activeTrack.lyricsSource) {
       setLyricsLoading(false);
       return;
     }
@@ -307,34 +304,21 @@ export default function App() {
       controller.signal
     )
       .then((result) => {
-        if (controller.signal.aborted || result.lines.length === 0) return;
-        const nextSource =
-          result.source === 'none' ? 'studio' : result.source;
+        if (controller.signal.aborted) return;
 
-        setCatalogTracks((prev) =>
-          prev.map((t) =>
+        const patchTrack = (list: Track[]) =>
+          list.map((t) =>
             t.id === targetId
-              ? { ...t, lyrics: result.lines, lyricsSource: nextSource }
+              ? { ...t, lyrics: result.lines, lyricsSource: result.source }
               : t
-          )
-        );
-        setTrendingTracks((prev) =>
-          prev.map((t) =>
-            t.id === targetId
-              ? { ...t, lyrics: result.lines, lyricsSource: nextSource }
-              : t
-          )
-        );
-        setLocalTracks((prev) =>
-          prev.map((t) =>
-            t.id === targetId
-              ? { ...t, lyrics: result.lines, lyricsSource: nextSource }
-              : t
-          )
-        );
+          );
+
+        setCatalogTracks(patchTrack);
+        setTrendingTracks(patchTrack);
+        setLocalTracks(patchTrack);
       })
       .catch(() => {
-        // Ignore abort / offline error
+        // Ignore abort / transient offline error
       })
       .finally(() => {
         if (!controller.signal.aborted) {

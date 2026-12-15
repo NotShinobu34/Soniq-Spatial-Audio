@@ -28,6 +28,13 @@ export interface LyricLine {
   text: string;
 }
 
+export type LyricsSource =
+  | 'lrclib-synced'
+  | 'clashgram-synced'
+  | 'lrclib-plain'
+  | 'clashgram-plain'
+  | 'none';
+
 export interface Track {
   id: TrackId;
   title: string;
@@ -45,7 +52,7 @@ export interface Track {
   artworkUrl?: string;
   previewUrl?: string;
   source?: 'itunes' | 'local' | 'studio';
-  lyricsSource?: 'lrclib-synced' | 'lrclib-plain' | 'studio';
+  lyricsSource?: LyricsSource;
   keySignature: string;
   audioUrl?: string;
   moodAffinity: Record<MoodPromptId, number>;
