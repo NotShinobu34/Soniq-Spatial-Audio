@@ -80,6 +80,8 @@ export class SpatialAudioEngine {
   private volume = 0.28;
   private stepIndex = 0;
   private playSessionId = 0;
+  private onEndedCb: (() => void) | null = null;
+  private onDurationCb: ((durationSec: number) => void) | null = null;
 
   private constructor() {}
 
@@ -219,7 +221,7 @@ export class SpatialAudioEngine {
       const audio = new Audio();
       audio.crossOrigin = 'anonymous';
       audio.preload = 'auto';
-      audio.loop = true;
+      audio.loop = false;
 
       const mediaSource = ctx.createMediaElementSource(audio);
       if (this.panner) {
@@ -237,12 +239,29 @@ export class SpatialAudioEngine {
 
       audio.addEventListener('canplay', clearFallbackTimer);
       audio.addEventListener('playing', clearFallbackTimer);
+      audio.addEventListener('loadedmetadata', () => {
+        if (
+          this.currentMediaUrl &&
+          Number.isFinite(audio.duration) &&
+          audio.duration > 1 &&
+          this.onDurationCb
+        ) {
+          this.onDurationCb(audio.duration);
+        }
+      });
+      audio.addEventListener('ended', () => {
+        if (this.isPlaying && !this.usingFallback && this.onEndedCb) {
+          this.onEndedCb();
+        }
+      });
 
       audio.addEventListener('error', () => {
         clearFallbackTimer();
         const failedUrl = this.currentMediaUrl;
         if (!failedUrl || !this.isPlaying) return;
-        this.failedUrls.add(failedUrl);
+        if (!failedUrl.startsWith('blob:')) {
+          this.failedUrls.add(failedUrl);
+        }
         this.activateProceduralFallback(this.playSessionId);
       });
 
@@ -312,24 +331,35 @@ export class SpatialAudioEngine {
     const ctx = this.ctx;
     if (!ctx) return;
 
+    const isBlob = url.startsWith('blob:');
+    if (!isBlob && typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.activateProceduralFallback(sessionId);
+      return;
+    }
+
     const audio = this.ensureMediaElement(ctx);
     this.usingFallback = false;
     this.currentMediaUrl = url;
+
+    // CRITICAL CORS RULE: Set crossOrigin="anonymous" BEFORE assigning audio.src
+    audio.crossOrigin = 'anonymous';
     audio.src = url;
     audio.currentTime = 0;
 
-    // Watchdog in case a missing file stalls instead of throwing immediately
-    this.mediaFallbackTimer = window.setTimeout(() => {
-      if (
-        this.playSessionId === sessionId &&
-        this.isPlaying &&
-        !this.usingFallback &&
-        audio.readyState < 2
-      ) {
-        this.failedUrls.add(url);
-        this.activateProceduralFallback(sessionId);
-      }
-    }, 1200);
+    // Watchdog in case a remote stream stalls or fails silently
+    if (!isBlob) {
+      this.mediaFallbackTimer = window.setTimeout(() => {
+        if (
+          this.playSessionId === sessionId &&
+          this.isPlaying &&
+          !this.usingFallback &&
+          audio.readyState < 2
+        ) {
+          this.failedUrls.add(url);
+          this.activateProceduralFallback(sessionId);
+        }
+      }, 6500);
+    }
 
     const playPromise = audio.play();
     if (playPromise && typeof playPromise.catch === 'function') {
@@ -337,7 +367,9 @@ export class SpatialAudioEngine {
         if (this.playSessionId !== sessionId || !this.isPlaying) return;
         const name = err instanceof Error ? err.name : '';
         if (name === 'AbortError') return;
-        this.failedUrls.add(url);
+        if (!isBlob) {
+          this.failedUrls.add(url);
+        }
         this.activateProceduralFallback(sessionId);
       });
     }
@@ -469,6 +501,27 @@ export class SpatialAudioEngine {
 
   public getIsUsingFallback(): boolean {
     return this.usingFallback;
+  }
+
+  public getPlaybackTimeSec(): number | null {
+    if (
+      !this.usingFallback &&
+      this.audioEl &&
+      this.currentMediaUrl &&
+      !this.audioEl.paused &&
+      Number.isFinite(this.audioEl.currentTime)
+    ) {
+      return this.audioEl.currentTime;
+    }
+    return null;
+  }
+
+  public setOnEnded(cb: (() => void) | null): void {
+    this.onEndedCb = cb;
+  }
+
+  public setOnDurationChange(cb: ((durationSec: number) => void) | null): void {
+    this.onDurationCb = cb;
   }
 
   /**

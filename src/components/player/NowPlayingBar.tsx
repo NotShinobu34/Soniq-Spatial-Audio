@@ -97,6 +97,7 @@ export function NowPlayingBar({
         <div className="md:col-span-4 flex items-center gap-3 min-w-0">
           <TrackArtwork
             gradient={activeTrack.coverGradient}
+            artworkUrl={activeTrack.artworkUrl}
             title={activeTrack.title}
             size="sm"
             isActive

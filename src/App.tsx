@@ -4,6 +4,11 @@ import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import Lenis from 'lenis';
 import { AnimatePresence, motion } from 'motion/react';
 import { audioEngine, type EqSettings } from './lib/audioEngine';
+import {
+  createTrackFromLocalFile,
+  fetchSyncedLyrics,
+  fetchTrendingTracks,
+} from './lib/musicService';
 import { BentoChapter } from './components/chapters/BentoChapter';
 import { EngineChapter } from './components/chapters/EngineChapter';
 import { HeroChapter } from './components/chapters/HeroChapter';
@@ -29,7 +34,7 @@ gsap.registerPlugin(ScrollTrigger);
 
 const LIKED_STORAGE_KEY = 'soniq-liked-tracks';
 const PLAYER_STATE_STORAGE_KEY = 'soniq-player-state';
-const VALID_TRACK_IDS = new Set<TrackId>(TRACKS.map((t) => t.id));
+const STUDIO_TRACK_IDS = new Set<TrackId>(TRACKS.map((t) => t.id));
 const DEFAULT_QUEUE_IDS: TrackId[] = TRACKS.map((t) => t.id);
 
 interface PersistedPlayerState {
@@ -54,7 +59,7 @@ function readPersistedLikedIds(): Set<TrackId> {
     if (Array.isArray(parsed)) {
       const valid = parsed.filter(
         (id): id is TrackId =>
-          typeof id === 'string' && VALID_TRACK_IDS.has(id as TrackId)
+          typeof id === 'string' && !id.startsWith('local-')
       );
       return new Set<TrackId>(valid);
     }
@@ -99,11 +104,17 @@ export default function App() {
   const [appMode, setAppMode] = useState<AppMode>('showcase');
   const [stageMode, setStageMode] = useState(false);
 
+  const [catalogTracks, setCatalogTracks] = useState<Track[]>(() => TRACKS);
+  const [trendingTracks, setTrendingTracks] = useState<Track[]>([]);
+  const [localTracks, setLocalTracks] = useState<Track[]>([]);
+  const [isLoadingTrending, setIsLoadingTrending] = useState(true);
+  const [lyricsLoading, setLyricsLoading] = useState(false);
+
   const [selectedMoodId, setSelectedMoodId] =
     useState<MoodPromptId>('deep-focus');
   const [activeTrackId, setActiveTrackId] = useState<TrackId>(() =>
     initialPlayerState.activeTrackId &&
-    VALID_TRACK_IDS.has(initialPlayerState.activeTrackId)
+    STUDIO_TRACK_IDS.has(initialPlayerState.activeTrackId)
       ? initialPlayerState.activeTrackId
       : 'midnight-lofi'
   );
@@ -112,7 +123,7 @@ export default function App() {
   );
   const [queueIds, setQueueIds] = useState<TrackId[]>(() => {
     const persisted = initialPlayerState.queueIds?.filter((id) =>
-      VALID_TRACK_IDS.has(id)
+      STUDIO_TRACK_IDS.has(id)
     );
     return persisted && persisted.length > 0 ? persisted : DEFAULT_QUEUE_IDS;
   });
@@ -154,10 +165,11 @@ export default function App() {
     velocity: 0,
     chapter: 0,
   });
+  const objectUrlsRef = useRef<string[]>([]);
 
   const tracksById = useMemo(
-    () => new Map(TRACKS.map((t) => [t.id, t])),
-    []
+    () => new Map(catalogTracks.map((t) => [t.id, t])),
+    [catalogTracks]
   );
 
   // Showcase AI-ranked 3-track queue based on active Mood Prompt
@@ -171,9 +183,118 @@ export default function App() {
   }, [selectedMoodId]);
 
   const activeTrack = useMemo(
-    () => tracksById.get(activeTrackId) ?? TRACKS[0],
-    [activeTrackId, tracksById]
+    () => tracksById.get(activeTrackId) ?? catalogTracks[0] ?? TRACKS[0],
+    [activeTrackId, catalogTracks, tracksById]
   );
+
+  const registerTracks = useCallback((incoming: Track[]) => {
+    if (incoming.length === 0) return;
+    setCatalogTracks((prev) => {
+      const existing = new Set(prev.map((t) => t.id));
+      const additions = incoming.filter((t) => !existing.has(t.id));
+      return additions.length > 0 ? [...prev, ...additions] : prev;
+    });
+  }, []);
+
+  // Fetch Audius trending tracks on initial load (graceful offline fallback)
+  useEffect(() => {
+    const controller = new AbortController();
+    setIsLoadingTrending(true);
+
+    fetchTrendingTracks(20, controller.signal)
+      .then((fetched) => {
+        if (controller.signal.aborted) return;
+        if (fetched.length > 0) {
+          setTrendingTracks(fetched);
+          registerTracks(fetched);
+        }
+      })
+      .catch(() => {
+        // Offline / network error: studio tracks remain ready
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsLoadingTrending(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [registerTracks]);
+
+  // Fetch millisecond-synced lyrics from LRCLIB whenever activeTrack changes
+  useEffect(() => {
+    if (
+      activeTrack.lyricsSource === 'lrclib-synced' ||
+      activeTrack.lyricsSource === 'lrclib-plain'
+    ) {
+      setLyricsLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLyricsLoading(true);
+    const targetId = activeTrack.id;
+
+    fetchSyncedLyrics(
+      activeTrack.title,
+      activeTrack.artist,
+      activeTrack.durationSec,
+      controller.signal
+    )
+      .then((result) => {
+        if (controller.signal.aborted || result.lines.length === 0) return;
+        const nextSource =
+          result.source === 'none' ? 'studio' : result.source;
+
+        setCatalogTracks((prev) =>
+          prev.map((t) =>
+            t.id === targetId
+              ? { ...t, lyrics: result.lines, lyricsSource: nextSource }
+              : t
+          )
+        );
+        setTrendingTracks((prev) =>
+          prev.map((t) =>
+            t.id === targetId
+              ? { ...t, lyrics: result.lines, lyricsSource: nextSource }
+              : t
+          )
+        );
+        setLocalTracks((prev) =>
+          prev.map((t) =>
+            t.id === targetId
+              ? { ...t, lyrics: result.lines, lyricsSource: nextSource }
+              : t
+          )
+        );
+      })
+      .catch(() => {
+        // Ignore abort / offline error
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLyricsLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [
+    activeTrack.artist,
+    activeTrack.durationSec,
+    activeTrack.id,
+    activeTrack.lyricsSource,
+    activeTrack.title,
+  ]);
+
+  // Revoke local object URLs on unmount
+  useEffect(() => {
+    return () => {
+      for (const url of objectUrlsRef.current) {
+        URL.revokeObjectURL(url);
+      }
+      audioEngine.stop();
+    };
+  }, []);
 
   // Sync theme attribute and localStorage
   useEffect(() => {
@@ -188,9 +309,12 @@ export default function App() {
   // Persist liked songs to localStorage
   useEffect(() => {
     try {
+      const persistable = Array.from(likedTrackIds).filter(
+        (id) => !id.startsWith('local-')
+      );
       window.localStorage.setItem(
         LIKED_STORAGE_KEY,
-        JSON.stringify(Array.from(likedTrackIds))
+        JSON.stringify(persistable)
       );
     } catch {
       // ignore storage failure
@@ -200,10 +324,16 @@ export default function App() {
   // Persist active queue and player preferences to localStorage
   useEffect(() => {
     try {
+      const persistableQueue = queueIds.filter(
+        (id) => STUDIO_TRACK_IDS.has(id)
+      );
       const payload: PersistedPlayerState = {
-        activeTrackId,
+        activeTrackId: STUDIO_TRACK_IDS.has(activeTrackId)
+          ? activeTrackId
+          : 'midnight-lofi',
         activePlaylistId,
-        queueIds,
+        queueIds:
+          persistableQueue.length > 0 ? persistableQueue : DEFAULT_QUEUE_IDS,
         shuffle,
         repeat,
         volume,
@@ -342,31 +472,69 @@ export default function App() {
     [activeTrack, queueIds, repeat, shuffle, tracksById]
   );
 
-  // High-precision playback clock progression (200ms) + automatic queue advancement
+  const advanceTrackOnEnd = useCallback(() => {
+    if (repeat === 'one') {
+      audioEngine.seek(0);
+      audioEngine.start(activeTrack);
+      setCurrentTimeSec(0);
+      return;
+    }
+    const next = getNextTrackInQueue(1);
+    if (!next) {
+      setIsPlaying(false);
+      audioEngine.stop();
+      setCurrentTimeSec(0);
+      return;
+    }
+    setActiveTrackId(next.id);
+    setCurrentTimeSec(0);
+    audioEngine.start(next);
+  }, [activeTrack, getNextTrackInQueue, repeat]);
+
+  // Sync HTMLAudioElement metadata duration & ended events
+  useEffect(() => {
+    audioEngine.setOnDurationChange((realDurationSec) => {
+      const rounded = Math.max(1, Math.round(realDurationSec));
+      const targetId = activeTrack.id;
+      setCatalogTracks((prev) =>
+        prev.map((t) =>
+          t.id === targetId ? { ...t, durationSec: rounded } : t
+        )
+      );
+      setLocalTracks((prev) =>
+        prev.map((t) =>
+          t.id === targetId ? { ...t, durationSec: rounded } : t
+        )
+      );
+    });
+    audioEngine.setOnEnded(advanceTrackOnEnd);
+
+    return () => {
+      audioEngine.setOnDurationChange(null);
+      audioEngine.setOnEnded(null);
+    };
+  }, [activeTrack.id, advanceTrackOnEnd]);
+
+  // High-precision playback clock progression (200ms), locked to HTMLAudioElement when streaming
   useEffect(() => {
     if (!isPlaying) return;
     let lastNow = performance.now();
+
     const id = window.setInterval(() => {
       const now = performance.now();
       const deltaSec = Math.max(0, (now - lastNow) / 1000);
       lastNow = now;
 
+      const mediaTime = audioEngine.getPlaybackTimeSec();
+      if (mediaTime !== null) {
+        setCurrentTimeSec(mediaTime);
+        return;
+      }
+
       setCurrentTimeSec((prev) => {
         const nextTime = prev + deltaSec;
         if (nextTime >= activeTrack.durationSec) {
-          if (repeat === 'one') {
-            audioEngine.seek(0);
-            audioEngine.start(activeTrack);
-            return 0;
-          }
-          const next = getNextTrackInQueue(1);
-          if (!next) {
-            setIsPlaying(false);
-            audioEngine.stop();
-            return 0;
-          }
-          setActiveTrackId(next.id);
-          audioEngine.start(next);
+          advanceTrackOnEnd();
           return 0;
         }
         return nextTime;
@@ -374,14 +542,7 @@ export default function App() {
     }, 200);
 
     return () => window.clearInterval(id);
-  }, [activeTrack, getNextTrackInQueue, isPlaying, repeat]);
-
-  // Stop audio on unmount
-  useEffect(() => {
-    return () => {
-      audioEngine.stop();
-    };
-  }, []);
+  }, [activeTrack.durationSec, advanceTrackOnEnd, isPlaying]);
 
   const handleTogglePlay = useCallback(() => {
     setIsPlaying((prev) => {
@@ -411,6 +572,34 @@ export default function App() {
     },
     [tracksById]
   );
+
+  const handleImportLocalFiles = useCallback((files: FileList | File[]) => {
+    const fileArray = Array.from(files).filter(
+      (f) =>
+        f.type.startsWith('audio/') ||
+        /\.(mp3|wav|flac|ogg|m4a|aac)$/i.test(f.name)
+    );
+    if (fileArray.length === 0) return;
+
+    const imported = fileArray.map((file) => {
+      const track = createTrackFromLocalFile(file);
+      if (track.audioUrl) {
+        objectUrlsRef.current.push(track.audioUrl);
+      }
+      return track;
+    });
+
+    setLocalTracks((prev) => [...imported, ...prev]);
+    setCatalogTracks((prev) => [...imported, ...prev]);
+
+    const first = imported[0];
+    const localQueue = imported.map((t) => t.id);
+    setQueueIds(localQueue);
+    setActiveTrackId(first.id);
+    setCurrentTimeSec(0);
+    setIsPlaying(true);
+    audioEngine.start(first);
+  }, []);
 
   const handleStepTrack = useCallback(
     (dir: 1 | -1) => {
@@ -449,17 +638,20 @@ export default function App() {
     });
   }, []);
 
-  const handleChangeVolume = useCallback((nextVol: number) => {
-    const clamped = Math.max(0, Math.min(1, nextVol));
-    setVolume(clamped);
-    if (clamped > 0 && isMuted) {
-      setIsMuted(false);
-      audioEngine.setMuted(false);
-    } else if (clamped === 0 && !isMuted) {
-      setIsMuted(true);
-      audioEngine.setMuted(true);
-    }
-  }, [isMuted]);
+  const handleChangeVolume = useCallback(
+    (nextVol: number) => {
+      const clamped = Math.max(0, Math.min(1, nextVol));
+      setVolume(clamped);
+      if (clamped > 0 && isMuted) {
+        setIsMuted(false);
+        audioEngine.setMuted(false);
+      } else if (clamped === 0 && !isMuted) {
+        setIsMuted(true);
+        audioEngine.setMuted(true);
+      }
+    },
+    [isMuted]
+  );
 
   const handleScrub = useCallback((nextSec: number) => {
     setCurrentTimeSec(nextSec);
@@ -491,7 +683,7 @@ export default function App() {
   const handleSelectMood = useCallback(
     (moodId: MoodPromptId, autoplay = false) => {
       setSelectedMoodId(moodId);
-      const ranked = [...TRACKS].sort(
+      const ranked = [...catalogTracks].sort(
         (a, b) => b.moodAffinity[moodId] - a.moodAffinity[moodId]
       );
       setQueueIds(ranked.map((t) => t.id));
@@ -505,7 +697,7 @@ export default function App() {
         }
       }
     },
-    [isPlaying]
+    [catalogTracks, isPlaying]
   );
 
   const navigateToSection = useCallback(
@@ -626,6 +818,11 @@ export default function App() {
           >
             <WebPlayerShell
               theme={theme}
+              allTracks={catalogTracks}
+              trendingTracks={trendingTracks}
+              localTracks={localTracks}
+              isLoadingTrending={isLoadingTrending}
+              lyricsLoading={lyricsLoading}
               activeTrack={activeTrack}
               isPlaying={isPlaying}
               currentTimeSec={currentTimeSec}
@@ -643,6 +840,8 @@ export default function App() {
               onToggleTheme={handleToggleTheme}
               onBackToShowcase={handleBackToShowcase}
               onTogglePlay={handleTogglePlay}
+              onRegisterTracks={registerTracks}
+              onImportLocalFiles={handleImportLocalFiles}
               onPlayTrack={(trackId, nextQueue) =>
                 handleSelectTrack(trackId, true, nextQueue)
               }

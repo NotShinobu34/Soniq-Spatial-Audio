@@ -11,6 +11,8 @@ import { TrackArtwork } from './TrackArtwork';
 
 interface HomeViewProps {
   tracks: Track[];
+  trendingTracks: Track[];
+  isLoadingTrending: boolean;
   playlists: Playlist[];
   moodPrompts: MoodPrompt[];
   activeTrackId: TrackId;
@@ -31,6 +33,8 @@ function getTimeGreeting(): string {
 
 export function HomeView({
   tracks,
+  trendingTracks,
+  isLoadingTrending,
   playlists,
   moodPrompts,
   activeTrackId,
@@ -42,7 +46,9 @@ export function HomeView({
   onSelectMoodMix,
 }: HomeViewProps) {
   const greeting = getTimeGreeting();
-  const jumpBackTracks = tracks.slice(0, 6);
+  const jumpBackTracks = (trendingTracks.length >= 6 ? trendingTracks : tracks).slice(0, 6);
+  const jumpBackQueue = jumpBackTracks.map((t) => t.id);
+  const trendingShelf = trendingTracks.slice(6, 16);
 
   return (
     <div className="space-y-8 pb-6">
@@ -87,10 +93,7 @@ export function HomeView({
                   if (isCurrent) {
                     onTogglePlay();
                   } else {
-                    onPlayTrack(
-                      track.id,
-                      tracks.map((t) => t.id)
-                    );
+                    onPlayTrack(track.id, jumpBackQueue);
                   }
                 }}
                 aria-label={`${showPause ? 'Pause' : 'Play'} ${track.title} by ${track.artist}`}
@@ -106,6 +109,7 @@ export function HomeView({
               >
                 <TrackArtwork
                   gradient={track.coverGradient}
+                  artworkUrl={track.artworkUrl}
                   title={track.title}
                   size="md"
                   isActive={isCurrent}
@@ -171,9 +175,84 @@ export function HomeView({
             className="font-mono-tabular text-[11px] uppercase tracking-wider"
             style={{ color: 'var(--accent-violet-text)' }}
           >
-            AI Neural Mixes
+            {isLoadingTrending
+              ? 'Loading Audius...'
+              : trendingTracks.length > 0
+              ? 'Audius Live + AI Mixes'
+              : 'AI Neural Mixes'}
           </span>
         </div>
+
+        {trendingShelf.length > 0 && (
+          <div className="flex gap-4 overflow-x-auto pb-2 snap-x">
+            {trendingShelf.map((track) => {
+              const isCurrent = track.id === activeTrackId;
+              const trendingQueue = trendingTracks.map((t) => t.id);
+
+              return (
+                <button
+                  key={track.id}
+                  type="button"
+                  onClick={() => {
+                    if (isCurrent) {
+                      onTogglePlay();
+                    } else {
+                      onPlayTrack(track.id, trendingQueue);
+                    }
+                  }}
+                  className="focus-ring group snap-start shrink-0 w-[186px] sm:w-[200px] soniq-glass rounded-2xl p-3 text-left transition-all duration-200 hover:-translate-y-0.5 cursor-pointer"
+                  style={{
+                    borderColor: isCurrent
+                      ? 'rgba(16, 185, 129, 0.5)'
+                      : 'var(--border-hairline)',
+                  }}
+                >
+                  <div className="relative mb-2.5">
+                    <TrackArtwork
+                      gradient={track.coverGradient}
+                      artworkUrl={track.artworkUrl}
+                      title={track.title}
+                      size="lg"
+                      isActive={isCurrent}
+                      isPlaying={isPlaying}
+                    />
+                    <span
+                      className="absolute bottom-2.5 right-2.5 size-10 rounded-full text-white flex items-center justify-center shadow-lg transition-transform duration-150 group-hover:scale-105"
+                      style={{
+                        background:
+                          'linear-gradient(135deg, var(--accent-emerald) 0%, var(--accent-emerald-deep) 100%)',
+                      }}
+                    >
+                      {isCurrent && isPlaying ? (
+                        <Pause className="size-4 fill-current" aria-hidden="true" />
+                      ) : (
+                        <Play
+                          className="size-4 fill-current translate-x-[1px]"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </span>
+                  </div>
+                  <div className="font-display font-semibold text-sm truncate">
+                    {track.title}
+                  </div>
+                  <div
+                    className="text-xs truncate mt-0.5"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    {track.artist}
+                  </div>
+                  <div
+                    className="font-mono-tabular text-[10px] uppercase mt-1 truncate"
+                    style={{ color: 'var(--accent-emerald-text)' }}
+                  >
+                    {track.genre}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <div className="flex gap-4 overflow-x-auto pb-2 snap-x">
           {moodPrompts.map((mood, idx) => {

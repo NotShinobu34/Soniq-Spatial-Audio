@@ -32,7 +32,7 @@ export function StageModeOverlay({
   const activeLineIndex = useMemo(() => {
     let idx = 0;
     for (let i = 0; i < track.lyrics.length; i++) {
-      if (currentTimeSec >= track.lyrics[i].timeSec) {
+      if (currentTimeSec >= track.lyrics[i].time) {
         idx = i;
       }
     }
@@ -147,10 +147,10 @@ export function StageModeOverlay({
 
               return (
                 <button
-                  key={`${track.id}-${line.timeSec}`}
+                  key={`${track.id}-${i}-${line.time}`}
                   ref={isActive ? activeLineRef : undefined}
                   type="button"
-                  onClick={() => onSeek(line.timeSec)}
+                  onClick={() => onSeek(line.time)}
                   className="focus-ring w-full text-left px-3 py-2 rounded-xl transition-all duration-300 flex items-baseline gap-3 cursor-pointer"
                   style={{
                     backgroundColor: isActive
@@ -167,7 +167,7 @@ export function StageModeOverlay({
                         : 'var(--text-muted)',
                     }}
                   >
-                    {formatTimeShort(line.timeSec)}
+                    {formatTimeShort(line.time)}
                   </span>
                   <span
                     className={`font-display leading-snug transition-all duration-300 ${

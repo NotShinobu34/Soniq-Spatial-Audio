@@ -1,5 +1,14 @@
-import { useMemo, useState } from 'react';
-import { Clock3, Heart, Pause, Play, Sparkles, Wand2 } from 'lucide-react';
+import { useMemo, useRef, useState, type DragEvent } from 'react';
+import {
+  Clock3,
+  FolderPlus,
+  HardDriveUpload,
+  Heart,
+  Pause,
+  Play,
+  Sparkles,
+  Wand2,
+} from 'lucide-react';
 import type {
   LibraryFilter,
   MoodPrompt,
@@ -18,6 +27,7 @@ interface PlaylistViewProps {
   playlistId: PlaylistId;
   playlists: Playlist[];
   allTracks: Track[];
+  localTracks: Track[];
   moodPrompts: MoodPrompt[];
   selectedMoodId: MoodPromptId;
   libraryFilter: LibraryFilter;
@@ -30,6 +40,7 @@ interface PlaylistViewProps {
   onToggleLike: (trackId: TrackId) => void;
   onOpenPlaylist: (playlistId: PlaylistId) => void;
   onSelectMood: (moodId: MoodPromptId) => void;
+  onImportLocalFiles: (files: FileList | File[]) => void;
 }
 
 export function PlaylistView({
@@ -37,6 +48,7 @@ export function PlaylistView({
   playlistId,
   playlists,
   allTracks,
+  localTracks,
   moodPrompts,
   selectedMoodId,
   libraryFilter,
@@ -49,8 +61,11 @@ export function PlaylistView({
   onToggleLike,
   onOpenPlaylist,
   onSelectMood,
+  onImportLocalFiles,
 }: PlaylistViewProps) {
   const [aiReorder, setAiReorder] = useState(false);
+  const [isDragActive, setIsDragActive] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const activePlaylist = useMemo(
     () => playlists.find((p) => p.id === playlistId) ?? null,
@@ -101,17 +116,219 @@ export function PlaylistView({
     });
   }, [libraryFilter, playlists]);
 
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragActive(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      onImportLocalFiles(e.dataTransfer.files);
+    }
+  };
+
   if (mode === 'library') {
+    const localQueueIds = localTracks.map((t) => t.id);
+
     return (
       <div className="space-y-7 pb-6">
-        <div className="space-y-1">
-          <h1 className="font-display font-bold tracking-tight text-2xl sm:text-3xl">
-            Your Library
-          </h1>
-          <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-            Saved 24-bit playlists, neural mood mixes, and liked studio masters.
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h1 className="font-display font-bold tracking-tight text-2xl sm:text-3xl">
+              Your Library
+            </h1>
+            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+              Saved playlists, liked tracks, and local MP3 / WAV / FLAC device imports.
+            </p>
+          </div>
+
+          <div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".mp3,.wav,.flac,audio/mpeg,audio/wav,audio/flac,audio/*"
+              multiple
+              className="sr-only"
+              aria-label="Import local MP3, WAV, or FLAC audio files"
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  onImportLocalFiles(e.target.files);
+                  e.target.value = '';
+                }
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="focus-ring h-11 px-4 rounded-full text-xs font-semibold text-white inline-flex items-center gap-2 transition-transform active:scale-95 cursor-pointer"
+              style={{
+                background:
+                  'linear-gradient(135deg, var(--accent-emerald) 0%, var(--accent-emerald-deep) 100%)',
+                boxShadow: '0 8px 22px -6px var(--accent-emerald-glow)',
+              }}
+            >
+              <FolderPlus className="size-4" aria-hidden="true" />
+              <span>Import Local Audio</span>
+            </button>
+          </div>
         </div>
+
+        {/* Drag-and-Drop Local MP3 / WAV / FLAC Zone */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragActive(true);
+          }}
+          onDragLeave={() => setIsDragActive(false)}
+          onDrop={handleDrop}
+          className="soniq-glass rounded-2xl p-5 border-2 border-dashed transition-colors flex flex-col sm:flex-row items-center justify-between gap-4"
+          style={{
+            borderColor: isDragActive
+              ? 'var(--accent-emerald)'
+              : 'var(--border-strong)',
+            backgroundColor: isDragActive
+              ? 'rgba(16, 185, 129, 0.1)'
+              : 'var(--bg-pill)',
+          }}
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span
+              className="size-11 rounded-xl flex items-center justify-center border shrink-0"
+              style={{
+                backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                borderColor: 'rgba(16, 185, 129, 0.35)',
+              }}
+            >
+              <HardDriveUpload
+                className="size-5"
+                style={{ color: 'var(--accent-emerald-text)' }}
+                aria-hidden="true"
+              />
+            </span>
+            <div className="min-w-0">
+              <div className="font-display font-semibold text-sm">
+                Drag &amp; Drop Local MP3, WAV, or FLAC Files
+              </div>
+              <div
+                className="text-xs mt-0.5"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                Zero-latency local object URL playback routed directly through Web Audio FFT &amp; 3D shaders.
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="focus-ring h-10 px-4 rounded-full border text-xs font-medium shrink-0 cursor-pointer"
+            style={{
+              backgroundColor: 'var(--bg-surface-elevated)',
+              borderColor: 'var(--border-hairline)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            Choose Files
+          </button>
+        </div>
+
+        {localTracks.length > 0 && (
+          <section aria-labelledby="local-imports-heading" className="space-y-3">
+            <h2
+              id="local-imports-heading"
+              className="font-display font-semibold text-lg tracking-tight"
+            >
+              Local Device Audio ({localTracks.length})
+            </h2>
+            <div className="soniq-glass rounded-2xl divide-y divide-[var(--border-hairline)] overflow-hidden">
+              {localTracks.map((track, idx) => {
+                const isCurrent = track.id === activeTrackId;
+                const liked = likedTrackIds.has(track.id);
+                return (
+                  <div
+                    key={track.id}
+                    className="flex items-center gap-3 px-4 py-2.5 hover:bg-[var(--bg-pill)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isCurrent) {
+                          onTogglePlay();
+                        } else {
+                          onPlayTrack(track.id, localQueueIds);
+                        }
+                      }}
+                      className="focus-ring flex items-center gap-3 flex-1 min-w-0 text-left py-1 rounded-xl cursor-pointer"
+                    >
+                      <span className="w-6 flex items-center justify-center shrink-0 font-mono-tabular text-xs">
+                        {isCurrent && isPlaying ? (
+                          <EqualizerBars
+                            isPlaying={isPlaying}
+                            reducedMotion={reducedMotion}
+                          />
+                        ) : (
+                          <span style={{ color: 'var(--text-muted)' }}>
+                            {idx + 1}
+                          </span>
+                        )}
+                      </span>
+                      <TrackArtwork
+                        gradient={track.coverGradient}
+                        artworkUrl={track.artworkUrl}
+                        title={track.title}
+                        size="xs"
+                        isActive={isCurrent}
+                        isPlaying={isPlaying}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className="text-sm font-medium truncate"
+                          style={{
+                            color: isCurrent
+                              ? 'var(--accent-emerald-text)'
+                              : 'var(--text-primary)',
+                          }}
+                        >
+                          {track.title}
+                        </div>
+                        <div
+                          className="text-xs truncate"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          {track.artist} · {track.bitrate}
+                        </div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onToggleLike(track.id)}
+                      aria-pressed={liked}
+                      aria-label={
+                        liked ? `Unlike ${track.title}` : `Like ${track.title}`
+                      }
+                      className="focus-ring size-10 rounded-full inline-flex items-center justify-center cursor-pointer shrink-0"
+                      style={{
+                        color: liked
+                          ? 'var(--accent-emerald)'
+                          : 'var(--text-muted)',
+                      }}
+                    >
+                      <Heart
+                        className={`size-4 ${liked ? 'fill-current' : ''}`}
+                        aria-hidden="true"
+                      />
+                    </button>
+
+                    <span
+                      className="font-mono-tabular text-xs w-11 text-right shrink-0"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {formatTimeShort(track.durationSec)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {/* Liked Songs Featured Card */}
@@ -459,6 +676,7 @@ export function PlaylistView({
                         >
                           <TrackArtwork
                             gradient={track.coverGradient}
+                            artworkUrl={track.artworkUrl}
                             title={track.title}
                             size="xs"
                             isActive={isCurrent}

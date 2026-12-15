@@ -1,16 +1,6 @@
 export type ThemeMode = 'dark' | 'light';
 
-export type TrackId =
-  | 'midnight-lofi'
-  | 'cyberpunk-synth'
-  | 'acoustic-rain'
-  | 'velvet-terminal'
-  | 'obsidian-pulse'
-  | 'glass-horizon'
-  | 'aurora-submerged'
-  | 'binaural-cedar'
-  | 'chrome-velodrome'
-  | 'solar-ember';
+export type TrackId = string;
 
 export type MoodPromptId =
   | 'deep-focus'
@@ -34,7 +24,7 @@ export type PlayerNavView = 'home' | 'search' | 'library' | 'playlist' | 'lyrics
 export type RepeatMode = 'off' | 'all' | 'one';
 
 export interface LyricLine {
-  timeSec: number;
+  time: number;
   text: string;
 }
 
@@ -52,6 +42,9 @@ export interface Track {
   accentHex: string;
   secondaryHex: string;
   coverGradient: string;
+  artworkUrl?: string;
+  source?: 'audius' | 'local' | 'studio';
+  lyricsSource?: 'lrclib-synced' | 'lrclib-plain' | 'studio';
   keySignature: string;
   audioUrl?: string;
   moodAffinity: Record<MoodPromptId, number>;

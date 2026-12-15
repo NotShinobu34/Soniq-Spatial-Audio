@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeft, Maximize2, Menu, Moon, Sun } from 'lucide-react';
-import { GENRE_TILES, MOOD_PROMPTS, PLAYLISTS, TRACKS } from '../../data/tracks';
+import { GENRE_TILES, MOOD_PROMPTS, PLAYLISTS } from '../../data/tracks';
 import type { EqSettings } from '../../lib/audioEngine';
 import type {
   LibraryFilter,
@@ -23,6 +23,11 @@ import { StageModeOverlay } from './StageModeOverlay';
 
 interface WebPlayerShellProps {
   theme: ThemeMode;
+  allTracks: Track[];
+  trendingTracks: Track[];
+  localTracks: Track[];
+  isLoadingTrending: boolean;
+  lyricsLoading: boolean;
   activeTrack: Track;
   isPlaying: boolean;
   currentTimeSec: number;
@@ -40,6 +45,8 @@ interface WebPlayerShellProps {
   onToggleTheme: () => void;
   onBackToShowcase: () => void;
   onTogglePlay: () => void;
+  onRegisterTracks: (incoming: Track[]) => void;
+  onImportLocalFiles: (files: FileList | File[]) => void;
   onPlayTrack: (trackId: TrackId, queueIds?: TrackId[]) => void;
   onStepTrack: (dir: 1 | -1) => void;
   onScrub: (sec: number) => void;
@@ -58,6 +65,11 @@ interface WebPlayerShellProps {
 
 export function WebPlayerShell({
   theme,
+  allTracks,
+  trendingTracks,
+  localTracks,
+  isLoadingTrending,
+  lyricsLoading,
   activeTrack,
   isPlaying,
   currentTimeSec,
@@ -75,6 +87,8 @@ export function WebPlayerShell({
   onToggleTheme,
   onBackToShowcase,
   onTogglePlay,
+  onRegisterTracks,
+  onImportLocalFiles,
   onPlayTrack,
   onStepTrack,
   onScrub,
@@ -309,7 +323,9 @@ export function WebPlayerShell({
             >
               {activeView === 'home' && (
                 <HomeView
-                  tracks={TRACKS}
+                  tracks={allTracks}
+                  trendingTracks={trendingTracks}
+                  isLoadingTrending={isLoadingTrending}
                   playlists={PLAYLISTS}
                   moodPrompts={MOOD_PROMPTS}
                   activeTrackId={activeTrack.id}
@@ -338,12 +354,13 @@ export function WebPlayerShell({
 
               {activeView === 'search' && (
                 <SearchView
-                  tracks={TRACKS}
+                  tracks={allTracks}
                   genres={GENRE_TILES}
                   activeTrackId={activeTrack.id}
                   likedTrackIds={likedTrackIds}
                   isPlaying={isPlaying}
                   reducedMotion={reducedMotion}
+                  onRegisterTracks={onRegisterTracks}
                   onPlayTrack={onPlayTrack}
                   onTogglePlay={onTogglePlay}
                   onToggleLike={onToggleLike}
@@ -355,7 +372,8 @@ export function WebPlayerShell({
                   mode={activeView === 'library' ? 'library' : 'playlist'}
                   playlistId={activePlaylistId}
                   playlists={PLAYLISTS}
-                  allTracks={TRACKS}
+                  allTracks={allTracks}
+                  localTracks={localTracks}
                   moodPrompts={MOOD_PROMPTS}
                   selectedMoodId={selectedMoodId}
                   libraryFilter={libraryFilter}
@@ -368,6 +386,7 @@ export function WebPlayerShell({
                   onToggleLike={onToggleLike}
                   onOpenPlaylist={handleOpenPlaylist}
                   onSelectMood={onSelectMoodMix}
+                  onImportLocalFiles={onImportLocalFiles}
                 />
               )}
 
@@ -377,6 +396,7 @@ export function WebPlayerShell({
                   currentTimeSec={currentTimeSec}
                   isPlaying={isPlaying}
                   isLiked={likedTrackIds.has(activeTrack.id)}
+                  lyricsLoading={lyricsLoading}
                   reducedMotion={reducedMotion}
                   onTogglePlay={onTogglePlay}
                   onToggleLike={() => onToggleLike(activeTrack.id)}

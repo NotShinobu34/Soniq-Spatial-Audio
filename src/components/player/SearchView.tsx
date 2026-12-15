@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Clock3, Heart, Play, Search, X } from 'lucide-react';
+import { Clock3, Heart, Loader2, Play, Search, X } from 'lucide-react';
+import { searchAudiusTracks } from '../../lib/musicService';
 import type { GenreTile, Track, TrackId } from '../../types/soniq';
 import { EqualizerBars } from './EqualizerBars';
 import { formatTimeShort } from './NowPlayingBar';
@@ -12,6 +13,7 @@ interface SearchViewProps {
   likedTrackIds: Set<TrackId>;
   isPlaying: boolean;
   reducedMotion: boolean;
+  onRegisterTracks: (incoming: Track[]) => void;
   onPlayTrack: (trackId: TrackId, queueIds?: TrackId[]) => void;
   onTogglePlay: () => void;
   onToggleLike: (trackId: TrackId) => void;
@@ -19,12 +21,12 @@ interface SearchViewProps {
 
 const GENRE_FILTER_CHIPS = [
   'All',
+  'Electronic',
   'Lo-Fi Tape',
   'Synthwave',
   'Spatial Ambient',
   'Acoustic Ambient',
-  'Deep Techno',
-  'Minimal Classical',
+  'Hip-Hop/Rap',
 ] as const;
 
 export function SearchView({
@@ -34,6 +36,7 @@ export function SearchView({
   likedTrackIds,
   isPlaying,
   reducedMotion,
+  onRegisterTracks,
   onPlayTrack,
   onTogglePlay,
   onToggleLike,
@@ -41,20 +44,57 @@ export function SearchView({
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [selectedGenre, setSelectedGenre] = useState<string>('All');
+  const [remoteResults, setRemoteResults] = useState<Track[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
 
-  // Debounce live search query (160ms)
+  // Debounce live search query (220ms)
   useEffect(() => {
     const id = window.setTimeout(() => {
       setDebouncedQuery(query);
-    }, 160);
+    }, 220);
     return () => window.clearTimeout(id);
   }, [query]);
+
+  // Query Audius Open Audio Search API when user types a search term
+  useEffect(() => {
+    const q = debouncedQuery.trim();
+    if (!q) {
+      setRemoteResults([]);
+      setIsSearching(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setIsSearching(true);
+
+    searchAudiusTracks(q, 24, controller.signal)
+      .then((results) => {
+        if (controller.signal.aborted) return;
+        setRemoteResults(results);
+        if (results.length > 0) {
+          onRegisterTracks(results);
+        }
+      })
+      .catch(() => {
+        // Ignore abort / network errors; local filter remains active
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsSearching(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [debouncedQuery, onRegisterTracks]);
 
   const filteredTracks = useMemo(() => {
     const q = debouncedQuery.trim().toLowerCase();
 
-    return tracks.filter((t) => {
-      if (selectedGenre !== 'All' && t.genre !== selectedGenre) {
+    const localMatches = tracks.filter((t) => {
+      if (
+        selectedGenre !== 'All' &&
+        !t.genre.toLowerCase().includes(selectedGenre.toLowerCase())
+      ) {
         return false;
       }
       if (!q) return true;
@@ -68,7 +108,33 @@ export function SearchView({
         bpmText.includes(q)
       );
     });
-  }, [debouncedQuery, selectedGenre, tracks]);
+
+    if (!q || remoteResults.length === 0) {
+      return localMatches;
+    }
+
+    const seen = new Set<string>();
+    const combined: Track[] = [];
+    for (const item of remoteResults) {
+      if (
+        selectedGenre !== 'All' &&
+        !item.genre.toLowerCase().includes(selectedGenre.toLowerCase())
+      ) {
+        continue;
+      }
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        combined.push(item);
+      }
+    }
+    for (const item of localMatches) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        combined.push(item);
+      }
+    }
+    return combined;
+  }, [debouncedQuery, remoteResults, selectedGenre, tracks]);
 
   const queueIds = useMemo(
     () => filteredTracks.map((t) => t.id),
@@ -79,9 +145,20 @@ export function SearchView({
     <div className="space-y-7 pb-6">
       {/* Search Bar & Genre Filter Chips */}
       <div className="space-y-4">
-        <h1 className="font-display font-bold tracking-tight text-2xl sm:text-3xl">
-          Search Catalog
-        </h1>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h1 className="font-display font-bold tracking-tight text-2xl sm:text-3xl">
+            Search Audius &amp; Studio Catalog
+          </h1>
+          {isSearching && (
+            <span
+              className="inline-flex items-center gap-1.5 font-mono-tabular text-xs"
+              style={{ color: 'var(--accent-emerald-text)' }}
+            >
+              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+              <span>Searching Audius...</span>
+            </span>
+          )}
+        </div>
 
         <div className="relative max-w-2xl">
           <label htmlFor="player-search-input" className="sr-only">
@@ -97,7 +174,7 @@ export function SearchView({
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search tracks, artists, albums, genres, or BPM (e.g. 124, Kaito)..."
+            placeholder="Search any song, Audius artist, genre, or BPM..."
             className="focus-ring w-full h-12 pl-11 pr-11 rounded-2xl border text-sm"
             style={{
               backgroundColor: 'var(--bg-surface-elevated)',
@@ -111,6 +188,7 @@ export function SearchView({
               onClick={() => {
                 setQuery('');
                 setDebouncedQuery('');
+                setRemoteResults([]);
               }}
               aria-label="Clear search query"
               className="focus-ring size-9 rounded-full flex items-center justify-center absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
@@ -170,6 +248,7 @@ export function SearchView({
               onClick={() => {
                 setQuery('');
                 setDebouncedQuery('');
+                setRemoteResults([]);
                 setSelectedGenre('All');
               }}
               className="focus-ring text-xs font-medium px-3 py-1 rounded-full border cursor-pointer"
@@ -221,24 +300,25 @@ export function SearchView({
           >
             {debouncedQuery.trim() || selectedGenre !== 'All'
               ? `Results (${filteredTracks.length})`
-              : 'All Lossless Tracks'}
+              : 'Trending & Studio Catalog'}
           </h2>
         </div>
 
-        {filteredTracks.length === 0 ? (
+        {filteredTracks.length === 0 && !isSearching ? (
           <div className="soniq-glass rounded-2xl p-8 text-center space-y-3">
             <p className="font-display font-semibold text-base">
               No tracks matched your filter
             </p>
             <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-              Try searching for a BPM like 88 or 124, switch genre chips, or
-              reset filters.
+              Try another artist or keyword, switch genre chips, or reset
+              filters.
             </p>
             <button
               type="button"
               onClick={() => {
                 setQuery('');
                 setDebouncedQuery('');
+                setRemoteResults([]);
                 setSelectedGenre('All');
               }}
               className="focus-ring h-11 px-5 rounded-full text-xs font-semibold text-white cursor-pointer"
@@ -342,6 +422,7 @@ export function SearchView({
                           >
                             <TrackArtwork
                               gradient={track.coverGradient}
+                              artworkUrl={track.artworkUrl}
                               title={track.title}
                               size="xs"
                               isActive={isCurrent}

@@ -8,6 +8,7 @@ interface LyricsViewProps {
   currentTimeSec: number;
   isPlaying: boolean;
   isLiked: boolean;
+  lyricsLoading?: boolean;
   reducedMotion: boolean;
   onTogglePlay: () => void;
   onToggleLike: () => void;
@@ -30,6 +31,7 @@ export function LyricsView({
   currentTimeSec,
   isPlaying,
   isLiked,
+  lyricsLoading = false,
   reducedMotion,
   onTogglePlay,
   onToggleLike,
@@ -40,7 +42,7 @@ export function LyricsView({
   const activeLineIndex = useMemo(() => {
     let idx = 0;
     for (let i = 0; i < track.lyrics.length; i++) {
-      if (currentTimeSec >= track.lyrics[i].timeSec) {
+      if (currentTimeSec >= track.lyrics[i].time) {
         idx = i;
       }
     }
@@ -81,6 +83,7 @@ export function LyricsView({
           >
             <TrackArtwork
               gradient={track.coverGradient}
+              artworkUrl={track.artworkUrl}
               title={track.title}
               size="lg"
               isActive
@@ -187,7 +190,14 @@ export function LyricsView({
               aria-hidden="true"
             />
             <span className="font-display font-semibold text-base">
-              Now Playing · Synced Lyrics
+              Now Playing ·{' '}
+              {lyricsLoading
+                ? 'Fetching LRCLIB Lyrics...'
+                : track.lyricsSource === 'lrclib-synced'
+                ? 'LRCLIB Synced'
+                : track.lyricsSource === 'lrclib-plain'
+                ? 'LRCLIB Lyrics'
+                : 'Synced Lyrics'}
             </span>
           </div>
 
@@ -219,10 +229,10 @@ export function LyricsView({
 
             return (
               <button
-                key={`${track.id}-${line.timeSec}`}
+                key={`${track.id}-${i}-${line.time}`}
                 ref={isActive ? activeLineRef : undefined}
                 type="button"
-                onClick={() => onSeek(line.timeSec)}
+                onClick={() => onSeek(line.time)}
                 className="focus-ring w-full text-left px-3.5 py-3 rounded-2xl transition-all duration-200 flex items-baseline gap-3.5 cursor-pointer"
                 style={{
                   backgroundColor: isActive
@@ -242,7 +252,7 @@ export function LyricsView({
                       : 'var(--text-muted)',
                   }}
                 >
-                  {formatLyricMs(line.timeSec)}
+                  {formatLyricMs(line.time)}
                 </span>
                 <span
                   className={`font-display leading-snug transition-all duration-200 ${
