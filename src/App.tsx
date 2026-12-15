@@ -17,6 +17,7 @@ import {
   createTrackFromLocalFile,
   fetchSyncedLyrics,
   fetchTrendingTracks,
+  resolveOfficialAudioStream,
 } from './lib/musicService';
 import { BentoChapter } from './components/chapters/BentoChapter';
 import { EngineChapter } from './components/chapters/EngineChapter';
@@ -201,6 +202,7 @@ export default function App() {
   const preloadedForTrackRef = useRef<string | null>(null);
   const crossfadedForTrackRef = useRef<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const playRequestIdRef = useRef<number>(0);
 
   const showNotice = useCallback((msg: string) => {
     setPlaybackNotice(msg);
@@ -565,6 +567,57 @@ export default function App() {
     [activeTrack, queueIds, repeat, shuffle, tracksById]
   );
 
+  const startTrackWithStreamResolution = useCallback(
+    (track: Track) => {
+      audioEngine.prepareOnUserGesture();
+      setActiveTrackId(track.id);
+      setCurrentTimeSec(0);
+      setIsPlaying(true);
+
+      if (track.source === 'local') {
+        const started = audioEngine.start(track);
+        setIsPlaying(started);
+        return;
+      }
+
+      playRequestIdRef.current += 1;
+      const reqId = playRequestIdRef.current;
+
+      void resolveOfficialAudioStream(track, 2500).then(
+        ({ streamUrl, isFullStream }) => {
+          if (playRequestIdRef.current !== reqId) return;
+          if (!streamUrl) {
+            audioEngine.stop();
+            setIsPlaying(false);
+            showNotice(
+              `No playable stream found for "${track.title}". Import local MP3/WAV/FLAC or try another song.`
+            );
+            return;
+          }
+
+          const resolvedTrack: Track = {
+            ...track,
+            audioUrl: streamUrl,
+            bitrate: isFullStream
+              ? 'FULL OFFICIAL STREAM'
+              : 'OFFICIAL 30S PREVIEW',
+          };
+
+          setCatalogTracks((prev) =>
+            prev.map((t) => (t.id === track.id ? resolvedTrack : t))
+          );
+          setTrendingTracks((prev) =>
+            prev.map((t) => (t.id === track.id ? resolvedTrack : t))
+          );
+
+          const started = audioEngine.start(resolvedTrack);
+          setIsPlaying(started);
+        }
+      );
+    },
+    [showNotice]
+  );
+
   const advanceTrackOnEnd = useCallback(() => {
     if (!activeTrack) {
       setIsPlaying(false);
@@ -584,11 +637,8 @@ export default function App() {
       setCurrentTimeSec(0);
       return;
     }
-    setActiveTrackId(next.id);
-    setCurrentTimeSec(0);
-    const ok = audioEngine.start(next);
-    setIsPlaying(ok);
-  }, [activeTrack, getNextTrackInQueue, repeat]);
+    startTrackWithStreamResolution(next);
+  }, [activeTrack, getNextTrackInQueue, repeat, startTrackWithStreamResolution]);
 
   // Sync HTMLAudioElement metadata duration, ended, and stream errors
   useEffect(() => {
@@ -612,8 +662,8 @@ export default function App() {
       setIsPlaying(false);
       showNotice(
         failedTrack?.audioUrl
-          ? `Unable to stream "${failedTrack.title}" (offline or CORS blocked). Try another track or import local MP3/WAV/FLAC.`
-          : 'No real audio file attached to this preview. Select an Audius stream or import local MP3/WAV/FLAC.'
+          ? `Unable to stream "${failedTrack.title}" (offline or CORS blocked). Try another song or import local MP3/WAV/FLAC.`
+          : 'No playable stream found for this track. Search an official song or import local MP3/WAV/FLAC.'
       );
     });
 
@@ -645,7 +695,14 @@ export default function App() {
         const upcoming = getNextTrackInQueue(1);
         if (upcoming && upcoming.id !== activeTrack.id) {
           preloadedForTrackRef.current = activeTrack.id;
-          audioEngine.preloadNext(upcoming);
+          void resolveOfficialAudioStream(upcoming, 2500).then(({ streamUrl }) => {
+            if (!streamUrl) return;
+            const resolvedUpcoming: Track = { ...upcoming, audioUrl: streamUrl };
+            setCatalogTracks((prev) =>
+              prev.map((t) => (t.id === upcoming.id ? resolvedUpcoming : t))
+            );
+            audioEngine.preloadNext(resolvedUpcoming);
+          });
         }
       }
 
@@ -693,25 +750,29 @@ export default function App() {
         playableTracks[0];
       if (!firstPlayable) {
         showNotice(
-          'No live stream loaded yet. Import local MP3, WAV, or FLAC files in Your Library.'
+          'No live stream loaded yet. Search a song or import local MP3, WAV, or FLAC files in Your Library.'
         );
         return;
       }
-      setActiveTrackId(firstPlayable.id);
-      setCurrentTimeSec(0);
-      const started = audioEngine.start(firstPlayable);
-      setIsPlaying(started);
+      startTrackWithStreamResolution(firstPlayable);
       return;
     }
 
     if (isPlaying) {
+      playRequestIdRef.current += 1;
       audioEngine.stop();
       setIsPlaying(false);
     } else {
-      const started = audioEngine.start(activeTrack);
-      setIsPlaying(started);
+      startTrackWithStreamResolution(activeTrack);
     }
-  }, [activeTrack, isPlaying, playableTracks, queueIds, showNotice]);
+  }, [
+    activeTrack,
+    isPlaying,
+    playableTracks,
+    queueIds,
+    showNotice,
+    startTrackWithStreamResolution,
+  ]);
 
   const handleSelectTrack = useCallback(
     (id: TrackId, autoplay = true, customQueue?: TrackId[]) => {
@@ -720,22 +781,23 @@ export default function App() {
       if (customQueue && customQueue.length > 0) {
         setQueueIds(customQueue);
       }
-      if (!chosen.audioUrl) {
+      if (!chosen.audioUrl && !chosen.previewUrl && chosen.source === 'studio') {
+        playRequestIdRef.current += 1;
         audioEngine.stop();
         setIsPlaying(false);
         showNotice(
-          `"${chosen.title}" has no remote stream offline. Select an Audius track or import local MP3/WAV/FLAC.`
+          `"${chosen.title}" has no remote stream offline. Search an official song or import local MP3/WAV/FLAC.`
         );
         return;
       }
-      setActiveTrackId(id);
-      setCurrentTimeSec(0);
       if (autoplay) {
-        const started = audioEngine.start(chosen);
-        setIsPlaying(started);
+        startTrackWithStreamResolution(chosen);
+      } else {
+        setActiveTrackId(id);
+        setCurrentTimeSec(0);
       }
     },
-    [showNotice, tracksById]
+    [showNotice, startTrackWithStreamResolution, tracksById]
   );
 
   const handleImportLocalFiles = useCallback((files: FileList | File[]) => {
@@ -771,14 +833,14 @@ export default function App() {
       if (!activeTrack) return;
       const next = getNextTrackInQueue(dir);
       if (!next) return;
-      setActiveTrackId(next.id);
-      setCurrentTimeSec(0);
       if (isPlaying) {
-        const started = audioEngine.start(next);
-        setIsPlaying(started);
+        startTrackWithStreamResolution(next);
+      } else {
+        setActiveTrackId(next.id);
+        setCurrentTimeSec(0);
       }
     },
-    [activeTrack, getNextTrackInQueue, isPlaying]
+    [activeTrack, getNextTrackInQueue, isPlaying, startTrackWithStreamResolution]
   );
 
   const handleToggleSpatial = useCallback(() => {

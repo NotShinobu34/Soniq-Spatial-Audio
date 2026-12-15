@@ -296,7 +296,15 @@ export class SpatialAudioEngine {
         if (!deck.currentMediaUrl || !this.isPlaying || this.activeDeckId !== deck.id) {
           return;
         }
+        const failedUrl = deck.currentMediaUrl;
         const failedTrack = deck.track;
+        if (
+          failedTrack?.previewUrl &&
+          failedTrack.previewUrl !== failedUrl
+        ) {
+          this.playDeckUrl(deck, failedTrack, failedTrack.previewUrl, false);
+          return;
+        }
         this.stop();
         this.onPlaybackErrorCb?.(failedTrack);
       });
@@ -304,6 +312,14 @@ export class SpatialAudioEngine {
       deck.audioEl = audio;
     }
     return deck.audioEl;
+  }
+
+  /**
+   * Call synchronously inside a click handler before async stream resolution
+   * so the AudioContext stays unlocked under browser autoplay policies.
+   */
+  public prepareOnUserGesture(): void {
+    this.ensureContext();
   }
 
   public start(track: Track): boolean {
@@ -470,6 +486,10 @@ export class SpatialAudioEngine {
         if (deck.sessionId !== sessionId || !this.isPlaying) return;
         const name = err instanceof Error ? err.name : '';
         if (name === 'AbortError') return;
+        if (track.previewUrl && track.previewUrl !== url) {
+          this.playDeckUrl(deck, track, track.previewUrl, false);
+          return;
+        }
         this.stop();
         this.onPlaybackErrorCb?.(track);
       });

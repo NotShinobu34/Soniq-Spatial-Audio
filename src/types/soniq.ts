@@ -43,7 +43,8 @@ export interface Track {
   secondaryHex: string;
   coverGradient: string;
   artworkUrl?: string;
-  source?: 'audius' | 'local' | 'studio';
+  previewUrl?: string;
+  source?: 'itunes' | 'local' | 'studio';
   lyricsSource?: 'lrclib-synced' | 'lrclib-plain' | 'studio';
   keySignature: string;
   audioUrl?: string;

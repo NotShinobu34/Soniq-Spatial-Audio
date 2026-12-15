@@ -1,33 +1,83 @@
 import type { LyricLine, MoodPromptId, Track } from '../types/soniq';
 
-const AUDIUS_API_BASE = 'https://api.audius.co/v1';
-const AUDIUS_APP_NAME = 'SONIQ';
+const ITUNES_API_BASE = 'https://itunes.apple.com/search';
 const LRCLIB_API_BASE = 'https://lrclib.net/api';
 
-interface AudiusArtwork {
-  '150x150'?: string;
-  '480x480'?: string;
-  '1000x1000'?: string;
+const PIPED_INSTANCES = [
+  'https://pipedapi.kavin.rocks',
+  'https://pipedapi.adminforge.de',
+  'https://api.piped.private.coffee',
+];
+
+const INVIDIOUS_INSTANCES = [
+  'https://inv.nadeko.net',
+  'https://invidious.nerdvpn.de',
+  'https://yewtu.be',
+];
+
+const NON_ORIGINAL_PATTERNS = [
+  'karaoke',
+  'tribute',
+  'made famous',
+  'cover',
+  'instrumental',
+  'remix',
+  'sped up',
+  'slowed',
+  'nightcore',
+  '8d audio',
+  'piano version',
+  'lofi version',
+  'ringtone',
+  'soundalike',
+];
+
+interface ItunesSongItem {
+  trackId?: number;
+  trackName?: string;
+  artistName?: string;
+  collectionName?: string;
+  primaryGenreName?: string;
+  artworkUrl100?: string;
+  artworkUrl60?: string;
+  previewUrl?: string;
+  trackTimeMillis?: number;
+  trackNumber?: number;
 }
 
-interface AudiusUser {
-  name?: string;
-  handle?: string;
+interface ItunesSearchResponse {
+  results?: ItunesSongItem[];
 }
 
-interface AudiusTrackItem {
-  id?: string | number;
+interface PipedSearchItem {
+  url?: string;
   title?: string;
-  genre?: string;
-  mood?: string;
-  duration?: number;
-  bpm?: number;
-  artwork?: AudiusArtwork | null;
-  user?: AudiusUser | null;
+  uploaderName?: string;
 }
 
-interface AudiusResponse {
-  data?: AudiusTrackItem[];
+interface PipedAudioStream {
+  url?: string;
+  mimeType?: string;
+  bitrate?: number;
+}
+
+interface PipedStreamsResponse {
+  audioStreams?: PipedAudioStream[];
+}
+
+interface InvidiousSearchItem {
+  videoId?: string;
+  title?: string;
+}
+
+interface InvidiousAdaptiveFormat {
+  url?: string;
+  type?: string;
+  bitrate?: string;
+}
+
+interface InvidiousVideoResponse {
+  adaptiveFormats?: InvidiousAdaptiveFormat[];
 }
 
 interface LrcLibRecord {
@@ -73,6 +123,7 @@ const COVER_PALETTES = [
 ];
 
 const lyricsCache = new Map<string, LyricsLookupResult>();
+const resolvedStreamCache = new Map<string, string>();
 
 function hashIndex(input: string, mod: number): number {
   let hash = 0;
@@ -82,119 +133,225 @@ function hashIndex(input: string, mod: number): number {
   return Math.abs(hash) % mod;
 }
 
-function inferMoodAffinity(
-  genre: string,
-  bpm: number
-): Record<MoodPromptId, number> {
+function inferMoodAffinity(genre: string): Record<MoodPromptId, number> {
   const g = genre.toLowerCase();
   if (
     g.includes('electronic') ||
-    g.includes('techno') ||
-    g.includes('house') ||
-    g.includes('dubstep') ||
-    g.includes('drum') ||
-    g.includes('trap') ||
-    bpm >= 115
+    g.includes('dance') ||
+    g.includes('hip-hop') ||
+    g.includes('pop') ||
+    g.includes('rock')
   ) {
     return {
-      'kinetic-drive': 95,
-      'spatial-drift': 84,
-      'deep-focus': 62,
-      'analog-warmth': 44,
+      'kinetic-drive': 94,
+      'spatial-drift': 85,
+      'deep-focus': 66,
+      'analog-warmth': 52,
     };
   }
-
   if (
     g.includes('ambient') ||
     g.includes('classical') ||
+    g.includes('jazz') ||
     g.includes('acoustic') ||
-    g.includes('folk') ||
-    g.includes('jazz')
+    g.includes('folk')
   ) {
     return {
-      'analog-warmth': 94,
+      'analog-warmth': 95,
       'spatial-drift': 92,
       'deep-focus': 88,
-      'kinetic-drive': 38,
+      'kinetic-drive': 40,
     };
   }
-
   return {
-    'deep-focus': 92,
-    'analog-warmth': 86,
-    'spatial-drift': 84,
-    'kinetic-drive': 64,
+    'deep-focus': 90,
+    'analog-warmth': 84,
+    'spatial-drift': 86,
+    'kinetic-drive': 72,
   };
 }
 
-function mapAudiusTrack(item: AudiusTrackItem): Track | null {
-  if (item.id === undefined || item.id === null) return null;
-  const rawId = String(item.id);
-  const title = (item.title ?? 'Untitled Stream').trim();
-  const artist = (item.user?.name || item.user?.handle || 'Audius Artist').trim();
-  const genre = (item.genre || 'Electronic').trim();
-  const bpm =
-    typeof item.bpm === 'number' && item.bpm > 40 && item.bpm < 220
-      ? Math.round(item.bpm)
-      : 108;
+function normalizeText(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function scoreItunesSong(item: ItunesSongItem, rawQuery: string): number {
+  const q = normalizeText(rawQuery);
+  const title = normalizeText(item.trackName ?? '');
+  const artist = normalizeText(item.artistName ?? '');
+  const album = normalizeText(item.collectionName ?? '');
+  const combined = `${title} ${artist}`;
+
+  let score = 0;
+
+  if (q) {
+    if (title === q) score += 160;
+    else if (title.startsWith(q)) score += 110;
+    else if (title.includes(` ${q}`)) score += 65;
+    else if (title.includes(q)) score += 45;
+
+    if (artist === q) score += 70;
+    else if (artist.startsWith(q)) score += 45;
+
+    const words = q.split(' ').filter(Boolean);
+    let matchedWords = 0;
+    for (const w of words) {
+      if (combined.includes(w)) matchedWords += 1;
+    }
+    if (words.length > 0 && matchedWords === words.length) {
+      score += 40;
+    }
+  }
+
+  // Penalize karaoke / cover / tribute / remix unless user asked for them
+  const metaBlob = `${title} ${artist} ${album}`;
+  for (const penaltyWord of NON_ORIGINAL_PATTERNS) {
+    if (metaBlob.includes(penaltyWord) && !q.includes(penaltyWord)) {
+      score -= 120;
+    }
+  }
+
+  // Subtle boost for official track number 1-14 studio album releases
+  if (typeof item.trackNumber === 'number' && item.trackNumber > 0 && item.trackNumber <= 15) {
+    score += 8;
+  }
+  if (item.previewUrl) {
+    score += 10;
+  }
+
+  return score;
+}
+
+function mapItunesItem(item: ItunesSongItem): Track | null {
+  if (!item.trackId || !item.trackName) return null;
+
+  const idStr = String(item.trackId);
+  const title = item.trackName.trim();
+  const artist = (item.artistName ?? 'Official Artist').trim();
+  const album = (item.collectionName ?? 'Single').trim();
+  const genre = (item.primaryGenreName ?? 'Pop').trim();
   const durationSec =
-    typeof item.duration === 'number' && item.duration > 10
-      ? Math.round(item.duration)
+    typeof item.trackTimeMillis === 'number' && item.trackTimeMillis > 1000
+      ? Math.round(item.trackTimeMillis / 1000)
       : 210;
 
-  const palette = COVER_PALETTES[hashIndex(rawId, COVER_PALETTES.length)];
-  const artworkUrl =
-    item.artwork?.['480x480'] ||
-    item.artwork?.['1000x1000'] ||
-    item.artwork?.['150x150'] ||
-    undefined;
+  const rawArtwork = item.artworkUrl100 || item.artworkUrl60 || '';
+  const artworkUrl = rawArtwork
+    ? rawArtwork.replace('100x100bb', '600x600bb').replace('60x60bb', '600x600bb')
+    : undefined;
 
-  const moodAffinity = inferMoodAffinity(genre, bpm);
+  const palette = COVER_PALETTES[hashIndex(idStr, COVER_PALETTES.length)];
 
   return {
-    id: `audius-${rawId}`,
+    id: `itunes-${idStr}`,
     title,
     artist,
-    album: item.mood ? `${item.mood} · Audius` : 'Audius Open Audio',
+    album,
     genre,
-    moodLabel: item.mood || `${genre} Stream`,
-    bpm,
+    moodLabel: `${genre} · Official Master`,
+    bpm: 112,
     durationSec,
-    bitrate: 'AUDIUS STREAM · 320/FLAC',
+    bitrate: 'OFFICIAL STREAM · AAC/FLAC',
     spatialProfile: 'HRTF 360° Spatial Bus',
     accentHex: palette.accentHex,
     secondaryHex: palette.secondaryHex,
     coverGradient: palette.gradient,
     artworkUrl,
-    source: 'audius',
+    previewUrl: item.previewUrl,
+    source: 'itunes',
     lyricsSource: 'studio',
-    keySignature: 'Dynamic Key',
-    audioUrl: `${AUDIUS_API_BASE}/tracks/${encodeURIComponent(
-      rawId
-    )}/stream?app_name=${AUDIUS_APP_NAME}`,
-    moodAffinity,
+    keySignature: 'Studio Master',
+    audioUrl: item.previewUrl,
+    moodAffinity: inferMoodAffinity(genre),
     lyrics: [
       { time: 0, text: `${title} — ${artist}` },
-      { time: 10, text: 'Streaming live via Audius Open Audio...' },
+      { time: 8, text: 'Syncing official timestamps via LRCLIB...' },
     ],
   };
 }
 
+/**
+ * Queries Apple's official iTunes Song catalog and ranks exact/original studio matches first.
+ */
+export async function searchOfficialSongs(
+  query: string,
+  limit = 8,
+  signal?: AbortSignal
+): Promise<Track[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  try {
+    // Request a slightly wider pool when ranking out karaoke/covers, then slice to limit
+    const fetchLimit = Math.max(limit, 16);
+    const url = `${ITUNES_API_BASE}?term=${encodeURIComponent(
+      trimmed
+    )}&entity=song&limit=${fetchLimit}`;
+    const res = await fetch(url, { signal });
+    if (!res.ok) return [];
+
+    const json = (await res.json()) as ItunesSearchResponse;
+    const rawItems = Array.isArray(json.results) ? json.results : [];
+
+    const ranked = [...rawItems].sort(
+      (a, b) => scoreItunesSong(b, trimmed) - scoreItunesSong(a, trimmed)
+    );
+
+    const seen = new Set<string>();
+    const tracks: Track[] = [];
+    for (const item of ranked) {
+      const mapped = mapItunesItem(item);
+      if (!mapped) continue;
+      const dedupeKey = `${normalizeText(mapped.title)}::${normalizeText(
+        mapped.artist
+      )}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      tracks.push(mapped);
+      if (tracks.length >= limit) break;
+    }
+    return tracks;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    return [];
+  }
+}
+
+/**
+ * Fetches official featured catalog songs for the Home & Playlist views on load.
+ */
 export async function fetchTrendingTracks(
   limit = 20,
   signal?: AbortSignal
 ): Promise<Track[]> {
   try {
-    const res = await fetch(
-      `${AUDIUS_API_BASE}/tracks/trending?app_name=${AUDIUS_APP_NAME}&limit=${limit}`,
-      { signal }
-    );
+    const url = `${ITUNES_API_BASE}?term=${encodeURIComponent(
+      'top hits'
+    )}&entity=song&limit=${limit}`;
+    const res = await fetch(url, { signal });
     if (!res.ok) return [];
-    const json = (await res.json()) as AudiusResponse;
-    const items = Array.isArray(json.data) ? json.data : [];
-    return items
-      .map(mapAudiusTrack)
-      .filter((t): t is Track => t !== null);
+    const json = (await res.json()) as ItunesSearchResponse;
+    const items = Array.isArray(json.results) ? json.results : [];
+
+    const seen = new Set<string>();
+    const tracks: Track[] = [];
+    for (const item of items) {
+      const mapped = mapItunesItem(item);
+      if (!mapped || !mapped.previewUrl) continue;
+      const key = `${normalizeText(mapped.title)}::${normalizeText(
+        mapped.artist
+      )}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      tracks.push(mapped);
+    }
+    return tracks;
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
@@ -203,32 +360,122 @@ export async function fetchTrendingTracks(
   }
 }
 
-export async function searchAudiusTracks(
-  query: string,
-  limit = 24,
-  signal?: AbortSignal
-): Promise<Track[]> {
-  const trimmed = query.trim();
-  if (!trimmed) return [];
-  try {
-    const res = await fetch(
-      `${AUDIUS_API_BASE}/tracks/search?query=${encodeURIComponent(
-        trimmed
-      )}&app_name=${AUDIUS_APP_NAME}&limit=${limit}`,
-      { signal }
-    );
-    if (!res.ok) return [];
-    const json = (await res.json()) as AudiusResponse;
-    const items = Array.isArray(json.data) ? json.data : [];
-    return items
-      .map(mapAudiusTrack)
-      .filter((t): t is Track => t !== null);
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw err;
-    }
-    return [];
+async function queryPipedInstance(
+  baseUrl: string,
+  searchQuery: string,
+  signal: AbortSignal
+): Promise<string> {
+  const searchRes = await fetch(
+    `${baseUrl}/search?q=${encodeURIComponent(searchQuery)}&filter=music_songs`,
+    { signal }
+  );
+  if (!searchRes.ok) throw new Error('Piped search failed');
+  const searchJson = (await searchRes.json()) as { items?: PipedSearchItem[] };
+  const firstItem = searchJson.items?.[0];
+  const watchUrl = firstItem?.url ?? '';
+  const match = watchUrl.match(/[?&]v=([^&]+)/);
+  const videoId = match?.[1] ?? watchUrl.split('/').pop();
+  if (!videoId) throw new Error('No Piped videoId');
+
+  const streamRes = await fetch(`${baseUrl}/streams/${videoId}`, { signal });
+  if (!streamRes.ok) throw new Error('Piped stream lookup failed');
+  const streamJson = (await streamRes.json()) as PipedStreamsResponse;
+  const audioStreams = (streamJson.audioStreams ?? []).filter((s) =>
+    Boolean(s.url)
+  );
+  if (audioStreams.length === 0) throw new Error('No Piped audio streams');
+
+  const preferred = audioStreams
+    .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0))
+    .find((s) => s.mimeType?.includes('mp4')) ?? audioStreams[0];
+
+  if (!preferred?.url) throw new Error('Empty Piped audio URL');
+  return preferred.url;
+}
+
+async function queryInvidiousInstance(
+  baseUrl: string,
+  searchQuery: string,
+  signal: AbortSignal
+): Promise<string> {
+  const searchRes = await fetch(
+    `${baseUrl}/api/v1/search?q=${encodeURIComponent(searchQuery)}&type=video`,
+    { signal }
+  );
+  if (!searchRes.ok) throw new Error('Invidious search failed');
+  const items = (await searchRes.json()) as InvidiousSearchItem[];
+  const videoId = Array.isArray(items) ? items[0]?.videoId : undefined;
+  if (!videoId) throw new Error('No Invidious videoId');
+
+  const videoRes = await fetch(`${baseUrl}/api/v1/videos/${videoId}`, {
+    signal,
+  });
+  if (!videoRes.ok) throw new Error('Invidious video lookup failed');
+  const videoJson = (await videoRes.json()) as InvidiousVideoResponse;
+  const formats = (videoJson.adaptiveFormats ?? []).filter(
+    (f) => f.url && f.type?.startsWith('audio/')
+  );
+  if (formats.length === 0) throw new Error('No Invidious audio formats');
+
+  const preferred =
+    formats.find((f) => f.type?.includes('audio/mp4')) ?? formats[0];
+  if (!preferred?.url) throw new Error('Empty Invidious audio URL');
+  return preferred.url;
+}
+
+/**
+ * Resolves a full-length audio stream via public Piped/Invidious instances
+ * (`${title} ${artist} official audio`), falling back immediately to the track's
+ * official iTunes `previewUrl` if resolution times out after `timeoutMs` (2.5s).
+ */
+export async function resolveOfficialAudioStream(
+  track: Track,
+  timeoutMs = 2500
+): Promise<{ streamUrl: string; isFullStream: boolean }> {
+  if (track.source === 'local' && track.audioUrl) {
+    return { streamUrl: track.audioUrl, isFullStream: true };
   }
+
+  const fallbackPreview = track.previewUrl ?? track.audioUrl ?? '';
+  const cacheKey = `${track.title.toLowerCase()}::${track.artist.toLowerCase()}`;
+  const cached = resolvedStreamCache.get(cacheKey);
+  if (cached) {
+    return { streamUrl: cached, isFullStream: true };
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { streamUrl: fallbackPreview, isFullStream: false };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+  const query = `${track.title} ${track.artist} official audio`;
+
+  try {
+    const candidates = [
+      ...PIPED_INSTANCES.map((inst) =>
+        queryPipedInstance(inst, query, controller.signal)
+      ),
+      ...INVIDIOUS_INSTANCES.map((inst) =>
+        queryInvidiousInstance(inst, query, controller.signal)
+      ),
+    ];
+
+    const resolvedUrl = await Promise.any(candidates);
+    window.clearTimeout(timeoutId);
+    controller.abort();
+
+    if (resolvedUrl) {
+      resolvedStreamCache.set(cacheKey, resolvedUrl);
+      return { streamUrl: resolvedUrl, isFullStream: true };
+    }
+  } catch {
+    // Timed out at 2.5s or all instances failed -> fall back to official iTunes previewUrl
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+
+  return { streamUrl: fallbackPreview, isFullStream: false };
 }
 
 const LRC_TIMESTAMP_RE = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
@@ -297,7 +544,6 @@ export async function fetchSyncedLyrics(
   if (cached) return cached;
 
   try {
-    // 1. Exact lookup via /api/get
     const getUrl = `${LRCLIB_API_BASE}/get?track_name=${encodeURIComponent(
       cleanTitle
     )}&artist_name=${encodeURIComponent(cleanArtist)}`;
@@ -323,7 +569,6 @@ export async function fetchSyncedLyrics(
       }
     }
 
-    // 2. Fallback fuzzy lookup via /api/search
     const searchUrl = `${LRCLIB_API_BASE}/search?q=${encodeURIComponent(
       `${cleanTitle} ${cleanArtist}`
     )}`;

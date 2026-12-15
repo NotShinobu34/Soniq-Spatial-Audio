@@ -187,9 +187,9 @@ export function HomeView({
             style={{ color: 'var(--accent-violet-text)' }}
           >
             {isLoadingTrending
-              ? 'Loading Audius...'
+              ? 'Loading Catalog...'
               : trendingTracks.length > 0
-              ? 'Audius Live + AI Mixes'
+              ? 'Official Catalog + AI Mixes'
               : 'AI Neural Mixes'}
           </span>
         </div>

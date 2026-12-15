@@ -151,7 +151,7 @@ export function NowPlayingBar({
                     backgroundColor: 'var(--accent-dynamic-glow)',
                   }}
                 >
-                  {activeTrack.source === 'local' ? 'LOCAL' : 'AUDIUS'}
+                  {activeTrack.source === 'local' ? 'LOCAL' : 'OFFICIAL'}
                 </span>
               )}
             </div>
