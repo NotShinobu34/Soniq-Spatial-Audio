@@ -26,12 +26,13 @@ import { SandboxChapter } from './components/chapters/SandboxChapter';
 import { WebPlayerShell } from './components/player/WebPlayerShell';
 import { SceneCanvas } from './components/three/SceneCanvas';
 import { Navbar } from './components/ui/Navbar';
-import { TRACKS } from './data/tracks';
+import { PLAYLISTS, TRACKS } from './data/tracks';
 import { useDocumentVisible } from './hooks/useDocumentVisible';
 import { useReducedMotion } from './hooks/useReducedMotion';
 import type {
   AppMode,
   MoodPromptId,
+  Playlist,
   PlaylistId,
   RepeatMode,
   ScrollState,
@@ -44,8 +45,105 @@ gsap.registerPlugin(ScrollTrigger);
 
 const LIKED_STORAGE_KEY = 'soniq-liked-tracks';
 const PLAYER_STATE_STORAGE_KEY = 'soniq-player-state';
+const CUSTOM_PLAYLISTS_STORAGE_KEY = 'soniq-custom-playlists';
+const PLAYLIST_TRACKS_STORAGE_KEY = 'soniq-playlist-tracks';
+const SAVED_TRACKS_STORAGE_KEY = 'soniq-saved-tracks';
 const STUDIO_TRACK_IDS = new Set<TrackId>(TRACKS.map((t) => t.id));
 const DEFAULT_QUEUE_IDS: TrackId[] = TRACKS.map((t) => t.id);
+
+const CUSTOM_PLAYLIST_PALETTES = [
+  {
+    accentHex: '#10B981',
+    secondaryHex: '#6366F1',
+    coverGradient: 'linear-gradient(135deg, #064e3b 0%, #10b981 52%, #6366f1 100%)',
+  },
+  {
+    accentHex: '#8B5CF6',
+    secondaryHex: '#EC4899',
+    coverGradient: 'linear-gradient(135deg, #312e81 0%, #8b5cf6 52%, #ec4899 100%)',
+  },
+  {
+    accentHex: '#06B6D4',
+    secondaryHex: '#3B82F6',
+    coverGradient: 'linear-gradient(135deg, #0f172a 0%, #06b6d4 52%, #3b82f6 100%)',
+  },
+  {
+    accentHex: '#F59E0B',
+    secondaryHex: '#10B981',
+    coverGradient: 'linear-gradient(135deg, #78350f 0%, #f59e0b 52%, #10b981 100%)',
+  },
+];
+
+function readPersistedCustomPlaylists(): Playlist[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_PLAYLISTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (p): p is Playlist =>
+          Boolean(p) &&
+          typeof p === 'object' &&
+          typeof (p as Playlist).id === 'string' &&
+          typeof (p as Playlist).title === 'string' &&
+          Array.isArray((p as Playlist).trackIds)
+      )
+      .map((p) => ({
+        ...p,
+        isCustom: true,
+        trackIds: p.trackIds.filter(
+          (id): id is TrackId => typeof id === 'string' && !id.startsWith('local-')
+        ),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function readPersistedPlaylistTrackOverrides(): Record<PlaylistId, TrackId[]> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(PLAYLIST_TRACKS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const clean: Record<PlaylistId, TrackId[]> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(v)) {
+        clean[k] = v.filter(
+          (id): id is TrackId => typeof id === 'string' && !id.startsWith('local-')
+        );
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function readPersistedSavedTracks(): Track[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(SAVED_TRACKS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (t): t is Track =>
+        Boolean(t) &&
+        typeof t === 'object' &&
+        typeof (t as Track).id === 'string' &&
+        typeof (t as Track).title === 'string' &&
+        !(t as Track).id.startsWith('local-')
+    );
+  } catch {
+    return [];
+  }
+}
 
 interface PersistedPlayerState {
   activePlaylistId?: PlaylistId;
@@ -114,12 +212,24 @@ export default function App() {
   const [appMode, setAppMode] = useState<AppMode>('showcase');
   const [stageMode, setStageMode] = useState(false);
 
-  const [catalogTracks, setCatalogTracks] = useState<Track[]>(() => TRACKS);
+  const [catalogTracks, setCatalogTracks] = useState<Track[]>(() => {
+    const saved = readPersistedSavedTracks();
+    if (saved.length === 0) return TRACKS;
+    const seen = new Set(TRACKS.map((t) => t.id));
+    return [...TRACKS, ...saved.filter((t) => !seen.has(t.id))];
+  });
   const [trendingTracks, setTrendingTracks] = useState<Track[]>([]);
   const [localTracks, setLocalTracks] = useState<Track[]>([]);
   const [isLoadingTrending, setIsLoadingTrending] = useState(true);
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [playbackNotice, setPlaybackNotice] = useState<string | null>(null);
+
+  const [customPlaylists, setCustomPlaylists] = useState<Playlist[]>(() =>
+    readPersistedCustomPlaylists()
+  );
+  const [playlistTrackOverrides, setPlaylistTrackOverrides] = useState<
+    Record<PlaylistId, TrackId[]>
+  >(() => readPersistedPlaylistTrackOverrides());
 
   const [selectedMoodId, setSelectedMoodId] =
     useState<MoodPromptId>('deep-focus');
@@ -127,7 +237,7 @@ export default function App() {
   // Strict Zero Autoplay Rule: initial playback is always stopped with null currentTrack
   const [activeTrackId, setActiveTrackId] = useState<TrackId | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTimeSec, setCurrentTimeSec] = useState(0);
+  const [seekVersion, setSeekVersion] = useState(0);
 
   const [activePlaylistId, setActivePlaylistId] = useState<PlaylistId>(
     () => initialPlayerState.activePlaylistId ?? 'midnight-coding'
@@ -193,6 +303,7 @@ export default function App() {
   const mainRef = useRef<HTMLDivElement>(null);
   const lenisRef = useRef<Lenis | null>(null);
   const scrollProgressRef = useRef<HTMLDivElement>(null);
+  const playbackTimeRef = useRef<number>(0);
   const scrollStateRef = useRef<ScrollState>({
     progress: 0,
     velocity: 0,
@@ -219,6 +330,22 @@ export default function App() {
     () => new Map(catalogTracks.map((t) => [t.id, t])),
     [catalogTracks]
   );
+
+  const playlists = useMemo<Playlist[]>(() => {
+    const builtIns = PLAYLISTS.map((pl) => ({
+      ...pl,
+      trackIds: playlistTrackOverrides[pl.id] ?? pl.trackIds,
+    }));
+    return [...builtIns, ...customPlaylists];
+  }, [customPlaylists, playlistTrackOverrides]);
+
+  const upNextTracks = useMemo<Track[]>(() => {
+    const idx = activeTrackId ? queueIds.indexOf(activeTrackId) : -1;
+    const slice = idx >= 0 ? queueIds.slice(idx + 1) : queueIds;
+    return slice
+      .map((id) => tracksById.get(id))
+      .filter((t): t is Track => Boolean(t));
+  }, [activeTrackId, queueIds, tracksById]);
 
   // Showcase 3-track list (prefers Audius streams when loaded, falls back to catalog preview)
   const orderedShowcaseTracks = useMemo(() => {
@@ -352,7 +479,7 @@ export default function App() {
     }
   }, [theme]);
 
-  // Persist liked songs to localStorage
+  // Persist liked songs, custom playlists, playlist track overrides, and saved track metadata
   useEffect(() => {
     try {
       const persistable = Array.from(likedTrackIds).filter(
@@ -366,6 +493,50 @@ export default function App() {
       // ignore storage failure
     }
   }, [likedTrackIds]);
+
+  useEffect(() => {
+    try {
+      const serializableCustom = customPlaylists.map((pl) => ({
+        ...pl,
+        trackIds: pl.trackIds.filter((id) => !id.startsWith('local-')),
+      }));
+      window.localStorage.setItem(
+        CUSTOM_PLAYLISTS_STORAGE_KEY,
+        JSON.stringify(serializableCustom)
+      );
+      window.localStorage.setItem(
+        PLAYLIST_TRACKS_STORAGE_KEY,
+        JSON.stringify(playlistTrackOverrides)
+      );
+
+      const referencedIds = new Set<TrackId>(likedTrackIds);
+      for (const pl of playlists) {
+        for (const id of pl.trackIds) {
+          referencedIds.add(id);
+        }
+      }
+      const tracksToPersist = catalogTracks
+        .filter(
+          (t) =>
+            referencedIds.has(t.id) &&
+            !t.id.startsWith('local-') &&
+            !STUDIO_TRACK_IDS.has(t.id)
+        )
+        .map((t) => ({ ...t, lyrics: [] }));
+      window.localStorage.setItem(
+        SAVED_TRACKS_STORAGE_KEY,
+        JSON.stringify(tracksToPersist)
+      );
+    } catch {
+      // ignore storage failure
+    }
+  }, [
+    catalogTracks,
+    customPlaylists,
+    likedTrackIds,
+    playlistTrackOverrides,
+    playlists,
+  ]);
 
   // Persist player preferences to localStorage (never auto-starts a track)
   useEffect(() => {
@@ -554,8 +725,9 @@ export default function App() {
   const startTrackWithStreamResolution = useCallback(
     (track: Track) => {
       audioEngine.prepareOnUserGesture();
+      playbackTimeRef.current = 0;
+      setSeekVersion((v) => v + 1);
       setActiveTrackId(track.id);
-      setCurrentTimeSec(0);
       setIsPlaying(true);
 
       if (track.source === 'local') {
@@ -610,15 +782,17 @@ export default function App() {
     if (repeat === 'one') {
       audioEngine.seek(0);
       const ok = audioEngine.start(activeTrack);
+      playbackTimeRef.current = 0;
+      setSeekVersion((v) => v + 1);
       setIsPlaying(ok);
-      setCurrentTimeSec(0);
       return;
     }
     const next = getNextTrackInQueue(1);
     if (!next) {
       setIsPlaying(false);
       audioEngine.stop();
-      setCurrentTimeSec(0);
+      playbackTimeRef.current = 0;
+      setSeekVersion((v) => v + 1);
       return;
     }
     startTrackWithStreamResolution(next);
@@ -700,8 +874,9 @@ export default function App() {
           crossfadedForTrackRef.current = activeTrack.id;
           const ok = audioEngine.crossfadeTo(upcoming, 3.0);
           if (ok) {
+            playbackTimeRef.current = 0;
+            setSeekVersion((v) => v + 1);
             setActiveTrackId(upcoming.id);
-            setCurrentTimeSec(0);
             return true;
           }
         }
@@ -710,15 +885,18 @@ export default function App() {
       return false;
     };
 
-    const id = window.setInterval(() => {
+    let rafId = 0;
+    const tick = () => {
       const mediaTime = audioEngine.getPlaybackTimeSec();
       if (mediaTime !== null) {
+        playbackTimeRef.current = mediaTime;
         if (maybeTriggerAutomix(mediaTime)) return;
-        setCurrentTimeSec(mediaTime);
       }
-    }, 200);
+      rafId = window.requestAnimationFrame(tick);
+    };
 
-    return () => window.clearInterval(id);
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
   }, [
     activeTrack,
     automixEnabled,
@@ -744,8 +922,11 @@ export default function App() {
 
     if (isPlaying) {
       playRequestIdRef.current += 1;
+      playbackTimeRef.current =
+        audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
       audioEngine.stop();
       setIsPlaying(false);
+      setSeekVersion((v) => v + 1);
     } else {
       startTrackWithStreamResolution(activeTrack);
     }
@@ -778,7 +959,8 @@ export default function App() {
         startTrackWithStreamResolution(chosen);
       } else {
         setActiveTrackId(id);
-        setCurrentTimeSec(0);
+        playbackTimeRef.current = 0;
+        setSeekVersion((v) => v + 1);
       }
     },
     [showNotice, startTrackWithStreamResolution, tracksById]
@@ -807,7 +989,8 @@ export default function App() {
     const localQueue = imported.map((t) => t.id);
     setQueueIds(localQueue);
     setActiveTrackId(first.id);
-    setCurrentTimeSec(0);
+    playbackTimeRef.current = 0;
+    setSeekVersion((v) => v + 1);
     const started = audioEngine.start(first);
     setIsPlaying(started);
   }, []);
@@ -821,7 +1004,8 @@ export default function App() {
         startTrackWithStreamResolution(next);
       } else {
         setActiveTrackId(next.id);
-        setCurrentTimeSec(0);
+        playbackTimeRef.current = 0;
+        setSeekVersion((v) => v + 1);
       }
     },
     [activeTrack, getNextTrackInQueue, isPlaying, startTrackWithStreamResolution]
@@ -857,11 +1041,55 @@ export default function App() {
   const handleScrub = useCallback(
     (nextSec: number) => {
       if (!activeTrack) return;
-      setCurrentTimeSec(nextSec);
-      audioEngine.seek(nextSec);
+      const clamped = Math.max(0, Math.min(nextSec, activeTrack.durationSec));
+      playbackTimeRef.current = clamped;
+      audioEngine.seek(clamped);
+      setSeekVersion((v) => v + 1);
     },
     [activeTrack]
   );
+
+  // Global keyboard shortcuts: Space (play/pause), ArrowLeft/ArrowRight (seek ±5s)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const isTextControl =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+
+      if (e.code === 'Space') {
+        if (
+          isTextControl ||
+          tag === 'BUTTON' ||
+          tag === 'A' ||
+          target?.getAttribute('role') === 'slider'
+        ) {
+          return;
+        }
+        e.preventDefault();
+        handleTogglePlay();
+        return;
+      }
+
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        if (isTextControl || target?.getAttribute('role') === 'slider') {
+          return;
+        }
+        if (!activeTrack) return;
+        e.preventDefault();
+        const liveSec =
+          audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+        const delta = e.key === 'ArrowRight' ? 5 : -5;
+        handleScrub(liveSec + delta);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTrack, handleScrub, handleTogglePlay]);
 
   const handleToggleLike = useCallback((trackId: TrackId) => {
     setLikedTrackIds((prev) => {
@@ -874,6 +1102,109 @@ export default function App() {
       return next;
     });
   }, []);
+
+  const handleCreatePlaylist = useCallback(
+    (name: string, initialTrack?: Track): PlaylistId | null => {
+      const trimmed = name.trim();
+      if (!trimmed) return null;
+      const id: PlaylistId = `custom-${Date.now().toString(36)}`;
+      const palette =
+        CUSTOM_PLAYLIST_PALETTES[
+          customPlaylists.length % CUSTOM_PLAYLIST_PALETTES.length
+        ];
+      if (initialTrack) {
+        registerTracks([initialTrack]);
+      }
+      const created: Playlist = {
+        id,
+        title: trimmed,
+        subtitle: 'Custom Playlist · Local Vault',
+        description: 'Your personal SONIQ collection persisted locally.',
+        category: 'playlists',
+        isLossless: true,
+        isAiMix: false,
+        isCustom: true,
+        accentHex: palette.accentHex,
+        secondaryHex: palette.secondaryHex,
+        coverGradient: palette.coverGradient,
+        trackIds: initialTrack ? [initialTrack.id] : [],
+      };
+      setCustomPlaylists((prev) => [...prev, created]);
+      showNotice(
+        initialTrack
+          ? `Created "${trimmed}" with "${initialTrack.title}".`
+          : `Created playlist "${trimmed}".`
+      );
+      return id;
+    },
+    [customPlaylists.length, registerTracks, showNotice]
+  );
+
+  const handleToggleTrackInPlaylist = useCallback(
+    (playlistId: PlaylistId, track: Track) => {
+      registerTracks([track]);
+      const isCustom = customPlaylists.some((pl) => pl.id === playlistId);
+
+      if (isCustom) {
+        setCustomPlaylists((prev) =>
+          prev.map((pl) => {
+            if (pl.id !== playlistId) return pl;
+            const exists = pl.trackIds.includes(track.id);
+            const nextIds = exists
+              ? pl.trackIds.filter((id) => id !== track.id)
+              : [...pl.trackIds, track.id];
+            showNotice(
+              exists
+                ? `Removed "${track.title}" from "${pl.title}".`
+                : `Added "${track.title}" to "${pl.title}".`
+            );
+            return { ...pl, trackIds: nextIds };
+          })
+        );
+        return;
+      }
+
+      const builtIn = PLAYLISTS.find((pl) => pl.id === playlistId);
+      if (!builtIn) return;
+      setPlaylistTrackOverrides((prev) => {
+        const currentIds = prev[playlistId] ?? builtIn.trackIds;
+        const exists = currentIds.includes(track.id);
+        const nextIds = exists
+          ? currentIds.filter((id) => id !== track.id)
+          : [track.id, ...currentIds];
+        showNotice(
+          exists
+            ? `Removed "${track.title}" from "${builtIn.title}".`
+            : `Added "${track.title}" to "${builtIn.title}".`
+        );
+        return { ...prev, [playlistId]: nextIds };
+      });
+    },
+    [customPlaylists, registerTracks, showNotice]
+  );
+
+  const handleDeletePlaylist = useCallback(
+    (playlistId: PlaylistId) => {
+      setCustomPlaylists((prev) => prev.filter((pl) => pl.id !== playlistId));
+      if (activePlaylistId === playlistId) {
+        setActivePlaylistId('midnight-coding');
+      }
+      showNotice('Playlist deleted.');
+    },
+    [activePlaylistId, showNotice]
+  );
+
+  const handleRemoveFromQueue = useCallback((trackId: TrackId) => {
+    setQueueIds((prev) => {
+      const idx = prev.indexOf(trackId);
+      if (idx < 0) return prev;
+      return [...prev.slice(0, idx), ...prev.slice(idx + 1)];
+    });
+  }, []);
+
+  const handleClearQueue = useCallback(() => {
+    setQueueIds(activeTrackId ? [activeTrackId] : []);
+  }, [activeTrackId]);
 
   const handleToggleShuffle = useCallback(() => {
     setShuffle((prev) => !prev);
@@ -985,7 +1316,8 @@ export default function App() {
                 activeTrack={activeTrack}
                 canPlay={canPlay}
                 isPlaying={isPlaying}
-                currentTimeSec={currentTimeSec}
+                playbackTimeRef={playbackTimeRef}
+                seekVersion={seekVersion}
                 spatialEnabled={spatialEnabled}
                 isMuted={isMuted}
                 selectedMoodId={selectedMoodId}
@@ -1020,13 +1352,16 @@ export default function App() {
               allTracks={catalogTracks}
               trendingTracks={trendingTracks}
               localTracks={localTracks}
+              playlists={playlists}
+              upNextTracks={upNextTracks}
               isLoadingTrending={isLoadingTrending}
               lyricsLoading={lyricsLoading}
               activeTrack={activeTrack}
               canPlay={canPlay}
               playbackNotice={playbackNotice}
               isPlaying={isPlaying}
-              currentTimeSec={currentTimeSec}
+              playbackTimeRef={playbackTimeRef}
+              seekVersion={seekVersion}
               spatialEnabled={spatialEnabled}
               isMuted={isMuted}
               volume={volume}
@@ -1050,6 +1385,11 @@ export default function App() {
               onStepTrack={handleStepTrack}
               onScrub={handleScrub}
               onToggleLike={handleToggleLike}
+              onToggleTrackInPlaylist={handleToggleTrackInPlaylist}
+              onCreatePlaylist={handleCreatePlaylist}
+              onDeletePlaylist={handleDeletePlaylist}
+              onRemoveFromQueue={handleRemoveFromQueue}
+              onClearQueue={handleClearQueue}
               onToggleShuffle={handleToggleShuffle}
               onCycleRepeat={handleCycleRepeat}
               onToggleAutomix={() => setAutomixEnabled((prev) => !prev)}

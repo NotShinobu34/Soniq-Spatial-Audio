@@ -54,7 +54,7 @@ export function Navbar({
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-3 sm:pt-4">
         <nav
           aria-label="Primary navigation"
-          className="pointer-events-auto soniq-glass-elevated rounded-full px-3 sm:px-5 h-14 flex items-center justify-between gap-3"
+          className="pointer-events-auto soniq-glass-elevated soniq-dock-blur rounded-full px-3 sm:px-5 h-14 flex items-center justify-between gap-3"
         >
           {/* Brand Logo */}
           <button

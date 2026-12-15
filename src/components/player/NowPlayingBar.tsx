@@ -1,7 +1,9 @@
+import { useEffect, useRef, type RefObject } from 'react';
 import {
   ArrowLeftRight,
   Disc3,
   Heart,
+  ListMusic,
   Maximize2,
   Mic2,
   Minimize2,
@@ -16,7 +18,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { EqSettings } from '../../lib/audioEngine';
+import { audioEngine, type EqSettings } from '../../lib/audioEngine';
 import type { RepeatMode, Track } from '../../types/soniq';
 import { EqDrawer } from './EqDrawer';
 import { TrackArtwork } from './TrackArtwork';
@@ -25,7 +27,8 @@ interface NowPlayingBarProps {
   activeTrack: Track | null;
   canPlay: boolean;
   isPlaying: boolean;
-  currentTimeSec: number;
+  playbackTimeRef: RefObject<number>;
+  seekVersion: number;
   isLiked: boolean;
   shuffle: boolean;
   repeat: RepeatMode;
@@ -34,6 +37,8 @@ interface NowPlayingBarProps {
   eq: EqSettings;
   spatialEnabled: boolean;
   lyricsActive: boolean;
+  queueOpen: boolean;
+  queueCount: number;
   stageMode: boolean;
   volume: number;
   isMuted: boolean;
@@ -49,6 +54,7 @@ interface NowPlayingBarProps {
   onChangeEq: (next: EqSettings) => void;
   onToggleSpatial: () => void;
   onToggleLyrics: () => void;
+  onToggleQueue: () => void;
   onToggleStageMode: () => void;
   onChangeVolume: (nextVol: number) => void;
   onToggleMute: () => void;
@@ -65,7 +71,8 @@ export function NowPlayingBar({
   activeTrack,
   canPlay,
   isPlaying,
-  currentTimeSec,
+  playbackTimeRef,
+  seekVersion,
   isLiked,
   shuffle,
   repeat,
@@ -74,6 +81,8 @@ export function NowPlayingBar({
   eq,
   spatialEnabled,
   lyricsActive,
+  queueOpen,
+  queueCount,
   stageMode,
   volume,
   isMuted,
@@ -89,16 +98,62 @@ export function NowPlayingBar({
   onChangeEq,
   onToggleSpatial,
   onToggleLyrics,
+  onToggleQueue,
   onToggleStageMode,
   onChangeVolume,
   onToggleMute,
 }: NowPlayingBarProps) {
   const durationSec = activeTrack?.durationSec ?? 0;
-  const progressPct =
-    activeTrack && durationSec > 0
-      ? Math.min(100, Math.max(0, (currentTimeSec / durationSec) * 100))
-      : 0;
   const effectiveVolume = isMuted ? 0 : volume;
+
+  const scrubberRef = useRef<HTMLInputElement>(null);
+  const elapsedRef = useRef<HTMLSpanElement>(null);
+  const isScrubbingRef = useRef(false);
+  const lastShownSecRef = useRef(-1);
+
+  useEffect(() => {
+    const safeDuration = Math.max(1, durationSec);
+
+    const syncScrubberDom = (sec: number) => {
+      const clamped = activeTrack
+        ? Math.max(0, Math.min(sec, safeDuration))
+        : 0;
+      const whole = Math.floor(clamped);
+      const pct =
+        activeTrack && durationSec > 0
+          ? Math.min(100, Math.max(0, (clamped / durationSec) * 100))
+          : 0;
+
+      if (elapsedRef.current && lastShownSecRef.current !== whole) {
+        lastShownSecRef.current = whole;
+        elapsedRef.current.textContent = formatTimeShort(clamped);
+      }
+
+      if (scrubberRef.current) {
+        scrubberRef.current.style.background = `linear-gradient(90deg, var(--accent-dynamic) ${pct.toFixed(
+          2
+        )}%, var(--border-strong) ${pct.toFixed(2)}%)`;
+        if (!isScrubbingRef.current) {
+          scrubberRef.current.value = String(whole);
+        }
+      }
+    };
+
+    lastShownSecRef.current = -1;
+    syncScrubberDom(playbackTimeRef.current);
+
+    if (!isPlaying || !activeTrack) return;
+
+    let rafId = 0;
+    const tick = () => {
+      const mediaTime =
+        audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+      syncScrubberDom(mediaTime);
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeTrack, durationSec, isPlaying, playbackTimeRef, seekVersion]);
 
   const repeatLabel =
     repeat === 'one'
@@ -110,7 +165,7 @@ export function NowPlayingBar({
   return (
     <footer
       aria-label="Now playing controls"
-      className="relative soniq-glass-elevated rounded-2xl px-3 sm:px-5 py-2.5 sm:py-3 shrink-0"
+      className="relative soniq-glass-elevated soniq-dock-blur rounded-2xl px-3 sm:px-5 py-2.5 sm:py-3 shrink-0"
     >
       {/* Floating 5-Band EQ Popover anchored above the bottom bar */}
       <EqDrawer
@@ -273,25 +328,40 @@ export function NowPlayingBar({
 
           <div className="w-full flex items-center gap-2.5">
             <span
+              ref={elapsedRef}
               className="font-mono-tabular text-[11px] w-9 text-right shrink-0"
               style={{ color: 'var(--text-muted)' }}
             >
-              {formatTimeShort(activeTrack ? currentTimeSec : 0)}
+              0:00
             </span>
             <input
+              ref={scrubberRef}
               type="range"
               disabled={!activeTrack}
               min={0}
               max={Math.max(1, durationSec)}
-              value={activeTrack ? Math.floor(currentTimeSec) : 0}
-              onChange={(e) => onScrub(Number(e.target.value))}
+              defaultValue={0}
+              onPointerDown={() => {
+                isScrubbingRef.current = true;
+              }}
+              onPointerUp={() => {
+                isScrubbingRef.current = false;
+              }}
+              onPointerCancel={() => {
+                isScrubbingRef.current = false;
+              }}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                if (elapsedRef.current) {
+                  elapsedRef.current.textContent = formatTimeShort(next);
+                }
+                onScrub(next);
+              }}
               aria-label="Seek track progress"
-              aria-valuetext={`${formatTimeShort(
-                activeTrack ? currentTimeSec : 0
-              )} of ${formatTimeShort(durationSec)}`}
               className="focus-ring soniq-range flex-1 min-w-0 disabled:opacity-40 disabled:cursor-not-allowed"
               style={{
-                background: `linear-gradient(90deg, var(--accent-dynamic) ${progressPct}%, var(--border-strong) ${progressPct}%)`,
+                background:
+                  'linear-gradient(90deg, var(--accent-dynamic) 0%, var(--border-strong) 0%)',
               }}
             />
             <span
@@ -369,6 +439,32 @@ export function NowPlayingBar({
           >
             <Mic2 className="size-3.5" aria-hidden="true" />
             <span className="hidden lg:inline">Lyrics</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleQueue}
+            aria-pressed={queueOpen}
+            aria-label={queueOpen ? 'Close play queue drawer' : 'Open play queue drawer'}
+            title={`Play Queue (${queueCount})`}
+            className="focus-ring h-10 px-2.5 rounded-full border text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+            style={{
+              backgroundColor: queueOpen
+                ? 'var(--accent-dynamic-glow)'
+                : 'var(--bg-pill)',
+              borderColor: queueOpen
+                ? 'var(--accent-dynamic)'
+                : 'var(--border-hairline)',
+              color: queueOpen ? 'var(--text-primary)' : 'var(--text-secondary)',
+            }}
+          >
+            <ListMusic className="size-3.5" aria-hidden="true" />
+            <span className="hidden xl:inline">Queue</span>
+            {queueCount > 0 && (
+              <span className="font-mono-tabular text-[10px] opacity-80">
+                {queueCount}
+              </span>
+            )}
           </button>
 
           <button

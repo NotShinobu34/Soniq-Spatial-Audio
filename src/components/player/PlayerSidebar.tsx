@@ -1,3 +1,4 @@
+import { useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   AudioLines,
@@ -7,6 +8,7 @@ import {
   Library,
   PanelLeftClose,
   PanelLeftOpen,
+  Plus,
   Search,
   Sparkles,
   X,
@@ -34,6 +36,7 @@ interface PlayerSidebarProps {
   onSelectView: (view: PlayerNavView) => void;
   onSelectPlaylist: (id: PlaylistId) => void;
   onChangeFilter: (filter: LibraryFilter) => void;
+  onCreatePlaylist: (name: string) => PlaylistId | null;
   onEnterStageMode: () => void;
   onBackToShowcase: () => void;
 }
@@ -60,9 +63,26 @@ export function PlayerSidebar({
   onSelectView,
   onSelectPlaylist,
   onChangeFilter,
+  onCreatePlaylist,
   onEnterStageMode,
   onBackToShowcase,
 }: PlayerSidebarProps) {
+  const [creatingPlaylist, setCreatingPlaylist] = useState(false);
+  const [newPlaylistName, setNewPlaylistName] = useState('');
+
+  const handleCreateSubmit = (e: FormEvent, isMobileDrawer: boolean) => {
+    e.preventDefault();
+    const trimmed = newPlaylistName.trim();
+    if (!trimmed) return;
+    const createdId = onCreatePlaylist(trimmed);
+    setNewPlaylistName('');
+    setCreatingPlaylist(false);
+    if (createdId) {
+      onSelectPlaylist(createdId);
+      if (isMobileDrawer) onCloseMobile();
+    }
+  };
+
   const filteredPlaylists = playlists.filter((pl) => {
     if (libraryFilter === 'all') return true;
     if (libraryFilter === 'lossless') return pl.isLossless;
@@ -241,32 +261,116 @@ export function PlayerSidebar({
         {/* Quick Filter Pills + Playlists */}
         <div className="soniq-glass rounded-2xl p-3 flex-1 min-h-0 flex flex-col gap-3">
           {!isNarrow && (
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Library quick filters">
-              {FILTER_PILLS.map((pill) => {
-                const active = libraryFilter === pill.id;
-                return (
-                  <button
-                    key={pill.id}
-                    type="button"
-                    onClick={() => onChangeFilter(pill.id)}
-                    aria-pressed={active}
-                    className="focus-ring min-h-9 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap"
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 px-0.5">
+                <span
+                  className="font-mono-tabular text-[11px] uppercase tracking-wider font-semibold"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  Playlists
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCreatingPlaylist((prev) => !prev)}
+                  aria-label="Create New Playlist"
+                  aria-expanded={creatingPlaylist}
+                  title="Create New Playlist"
+                  className="focus-ring size-7 rounded-full border flex items-center justify-center transition-colors hover:bg-[var(--bg-pill)] cursor-pointer"
+                  style={{
+                    backgroundColor: creatingPlaylist
+                      ? 'rgba(16, 185, 129, 0.16)'
+                      : 'var(--bg-pill)',
+                    borderColor: creatingPlaylist
+                      ? 'var(--accent-emerald)'
+                      : 'var(--border-hairline)',
+                    color: creatingPlaylist
+                      ? 'var(--accent-emerald-text)'
+                      : 'var(--text-primary)',
+                  }}
+                >
+                  <Plus className="size-3.5" aria-hidden="true" />
+                </button>
+              </div>
+
+              {creatingPlaylist && (
+                <form
+                  onSubmit={(e) => handleCreateSubmit(e, isMobileDrawer)}
+                  className="p-2 rounded-xl border space-y-2"
+                  style={{
+                    backgroundColor: 'var(--bg-pill)',
+                    borderColor: 'var(--border-strong)',
+                  }}
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newPlaylistName}
+                    onChange={(e) => setNewPlaylistName(e.target.value)}
+                    placeholder="New playlist title…"
+                    maxLength={40}
+                    aria-label="Playlist name"
+                    className="focus-ring w-full h-8 px-2.5 rounded-lg border text-xs"
                     style={{
-                      backgroundColor: active
-                        ? 'rgba(16, 185, 129, 0.16)'
-                        : 'var(--bg-pill)',
-                      borderColor: active
-                        ? 'rgba(16, 185, 129, 0.45)'
-                        : 'var(--border-hairline)',
-                      color: active
-                        ? 'var(--accent-emerald-text)'
-                        : 'var(--text-secondary)',
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
                     }}
-                  >
-                    {pill.label}
-                  </button>
-                );
-              })}
+                  />
+                  <div className="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreatingPlaylist(false);
+                        setNewPlaylistName('');
+                      }}
+                      className="focus-ring px-2.5 py-1 rounded-lg text-[11px] cursor-pointer"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={!newPlaylistName.trim()}
+                      className="focus-ring px-2.5 py-1 rounded-lg text-[11px] font-semibold text-white disabled:opacity-45 cursor-pointer"
+                      style={{ backgroundColor: 'var(--accent-emerald)' }}
+                    >
+                      Create
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div
+                className="flex flex-wrap gap-1.5"
+                role="group"
+                aria-label="Library quick filters"
+              >
+                {FILTER_PILLS.map((pill) => {
+                  const active = libraryFilter === pill.id;
+                  return (
+                    <button
+                      key={pill.id}
+                      type="button"
+                      onClick={() => onChangeFilter(pill.id)}
+                      aria-pressed={active}
+                      className="focus-ring min-h-9 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap"
+                      style={{
+                        backgroundColor: active
+                          ? 'rgba(16, 185, 129, 0.16)'
+                          : 'var(--bg-pill)',
+                        borderColor: active
+                          ? 'rgba(16, 185, 129, 0.45)'
+                          : 'var(--border-hairline)',
+                        color: active
+                          ? 'var(--accent-emerald-text)'
+                          : 'var(--text-secondary)',
+                      }}
+                    >
+                      {pill.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -406,7 +510,7 @@ export function PlayerSidebar({
           aria-label="Navigation drawer"
         >
           <div
-            className="fixed inset-0 bg-black/55 backdrop-blur-xs"
+            className="fixed inset-0 bg-black/65"
             onClick={onCloseMobile}
             aria-hidden="true"
           />

@@ -1,3 +1,4 @@
+import type { RefObject } from 'react';
 import { Disc3, Heart, Pause, Play, Sparkles } from 'lucide-react';
 import type { Track } from '../../types/soniq';
 import { KaraokeLyricsList } from './KaraokeLyricsList';
@@ -5,7 +6,8 @@ import { TrackArtwork } from './TrackArtwork';
 
 interface LyricsViewProps {
   track: Track | null;
-  currentTimeSec: number;
+  playbackTimeRef: RefObject<number>;
+  seekVersion: number;
   isPlaying: boolean;
   isLiked: boolean;
   lyricsLoading?: boolean;
@@ -17,7 +19,8 @@ interface LyricsViewProps {
 
 export function LyricsView({
   track,
-  currentTimeSec,
+  playbackTimeRef,
+  seekVersion,
   isPlaying,
   isLiked,
   lyricsLoading = false,
@@ -232,7 +235,9 @@ export function LyricsView({
           trackId={track.id}
           lyrics={track.lyrics}
           lyricsSource={track.lyricsSource}
-          currentTimeSec={currentTimeSec}
+          playbackTimeRef={playbackTimeRef}
+          seekVersion={seekVersion}
+          isPlaying={isPlaying}
           lyricsLoading={lyricsLoading}
           reducedMotion={reducedMotion}
           onSeek={onSeek}

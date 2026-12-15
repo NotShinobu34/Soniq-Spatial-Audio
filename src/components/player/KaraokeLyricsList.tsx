@@ -1,12 +1,15 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 import { Loader2, Music2 } from 'lucide-react';
+import { audioEngine } from '../../lib/audioEngine';
 import type { LyricLine, LyricsSource } from '../../types/soniq';
 
 interface KaraokeLyricsListProps {
   trackId: string;
   lyrics: LyricLine[];
   lyricsSource?: LyricsSource;
-  currentTimeSec: number;
+  playbackTimeRef: RefObject<number>;
+  seekVersion: number;
+  isPlaying: boolean;
   lyricsLoading?: boolean;
   reducedMotion: boolean;
   onSeek: (sec: number) => void;
@@ -18,38 +21,94 @@ export function KaraokeLyricsList({
   trackId,
   lyrics,
   lyricsSource,
-  currentTimeSec,
+  playbackTimeRef,
+  seekVersion,
+  isPlaying,
   lyricsLoading = false,
   reducedMotion,
   onSeek,
   compact = false,
   emptyLabel = 'No synced lyrics available for this track.',
 }: KaraokeLyricsListProps) {
-  const activeLineRef = useRef<HTMLButtonElement>(null);
+  const lineRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const prevActiveIdxRef = useRef<number>(-1);
 
   const isSynced =
     lyricsSource !== 'lrclib-plain' && lyricsSource !== 'clashgram-plain';
 
-  const activeLineIndex = useMemo(() => {
-    if (!isSynced || lyrics.length === 0) return -1;
-    let idx = -1;
-    for (let i = 0; i < lyrics.length; i++) {
-      if (currentTimeSec >= lyrics[i].time) {
-        idx = i;
-      }
-    }
-    return idx;
-  }, [currentTimeSec, isSynced, lyrics]);
-
+  // Reset cached active row index when track or lyrics change
   useEffect(() => {
-    if (activeLineIndex < 0) return;
-    const el = activeLineRef.current;
-    if (!el) return;
-    el.scrollIntoView({
-      behavior: reducedMotion ? 'auto' : 'smooth',
-      block: 'center',
-    });
-  }, [activeLineIndex, reducedMotion]);
+    const prevIdx = prevActiveIdxRef.current;
+    if (prevIdx >= 0 && lineRefs.current[prevIdx]) {
+      lineRefs.current[prevIdx]?.setAttribute('data-active', 'false');
+      lineRefs.current[prevIdx]?.removeAttribute('aria-current');
+    }
+    prevActiveIdxRef.current = -1;
+  }, [trackId, lyrics]);
+
+  // Zero-re-render requestAnimationFrame loop driving active lyric highlight & scroll
+  useEffect(() => {
+    if (!isSynced || lyrics.length === 0) return;
+
+    const syncActiveLine = () => {
+      const currentTime = isPlaying
+        ? audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current
+        : playbackTimeRef.current;
+
+      let nextIdx = -1;
+      for (let i = 0; i < lyrics.length; i++) {
+        if (currentTime >= lyrics[i].time) {
+          nextIdx = i;
+        }
+      }
+
+      const prevIdx = prevActiveIdxRef.current;
+      if (nextIdx === prevIdx) return;
+
+      if (prevIdx >= 0) {
+        const prevEl = lineRefs.current[prevIdx];
+        if (prevEl) {
+          prevEl.setAttribute('data-active', 'false');
+          prevEl.removeAttribute('aria-current');
+        }
+      }
+
+      if (nextIdx >= 0) {
+        const nextEl = lineRefs.current[nextIdx];
+        if (nextEl) {
+          nextEl.setAttribute('data-active', 'true');
+          nextEl.setAttribute('aria-current', 'true');
+          nextEl.scrollIntoView({
+            behavior: reducedMotion ? 'auto' : 'smooth',
+            block: 'center',
+          });
+        }
+      }
+
+      prevActiveIdxRef.current = nextIdx;
+    };
+
+    syncActiveLine();
+
+    if (!isPlaying) return;
+
+    let rafId = 0;
+    const tick = () => {
+      syncActiveLine();
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    isPlaying,
+    isSynced,
+    lyrics,
+    playbackTimeRef,
+    reducedMotion,
+    seekVersion,
+    trackId,
+  ]);
 
   if (lyricsLoading && lyrics.length === 0) {
     return (
@@ -103,8 +162,6 @@ export function KaraokeLyricsList({
       }
     >
       {lyrics.map((line, i) => {
-        const isActive = isSynced && i === activeLineIndex;
-
         if (!isSynced) {
           return (
             <p
@@ -122,42 +179,19 @@ export function KaraokeLyricsList({
         return (
           <button
             key={`${trackId}-${i}-${line.time}`}
-            ref={isActive ? activeLineRef : undefined}
+            ref={(el) => {
+              lineRefs.current[i] = el;
+            }}
+            data-active="false"
+            data-compact={compact ? 'true' : 'false'}
             type="button"
             onClick={() => onSeek(line.time)}
-            aria-current={isActive ? 'true' : undefined}
-            className={`focus-ring w-full text-left px-4 py-2.5 rounded-2xl transition-all duration-300 cursor-pointer flex items-center gap-3 ${
-              isActive
-                ? 'opacity-100 blur-none'
-                : 'opacity-40 blur-[0.6px] hover:opacity-85 hover:blur-none focus-visible:opacity-95 focus-visible:blur-none'
-            }`}
-            style={{
-              backgroundColor: isActive
-                ? 'rgba(16, 185, 129, 0.16)'
-                : 'transparent',
-              border: isActive
-                ? '1px solid rgba(16, 185, 129, 0.38)'
-                : '1px solid transparent',
-            }}
+            className="focus-ring karaoke-lyric-row w-full text-left px-4 py-2.5 rounded-2xl cursor-pointer flex items-center gap-3"
           >
             <span
-              className={`font-display leading-snug transition-all duration-300 ${
-                isActive
-                  ? compact
-                    ? 'text-lg sm:text-xl font-bold'
-                    : 'text-xl sm:text-2xl font-bold'
-                  : compact
-                  ? 'text-sm sm:text-base font-medium'
-                  : 'text-base sm:text-lg font-medium'
+              className={`karaoke-lyric-text font-display leading-snug font-medium ${
+                compact ? 'text-sm sm:text-base' : 'text-base sm:text-lg'
               }`}
-              style={{
-                color: isActive
-                  ? 'var(--text-primary)'
-                  : 'var(--text-secondary)',
-                textShadow: isActive
-                  ? '0 0 24px rgba(16, 185, 129, 0.45)'
-                  : undefined,
-              }}
             >
               {line.text}
             </span>

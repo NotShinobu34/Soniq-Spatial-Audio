@@ -10,7 +10,8 @@ import {
   X,
 } from 'lucide-react';
 import { searchOfficialSongs } from '../../lib/musicService';
-import type { GenreTile, Track, TrackId } from '../../types/soniq';
+import type { GenreTile, Playlist, PlaylistId, Track, TrackId } from '../../types/soniq';
+import { AddToPlaylistMenu } from './AddToPlaylistMenu';
 import { EqualizerBars } from './EqualizerBars';
 import { formatTimeShort } from './NowPlayingBar';
 import { TrackArtwork } from './TrackArtwork';
@@ -18,6 +19,7 @@ import { TrackArtwork } from './TrackArtwork';
 interface SearchViewProps {
   tracks: Track[];
   genres: GenreTile[];
+  playlists: Playlist[];
   activeTrackId: TrackId | null;
   likedTrackIds: Set<TrackId>;
   isPlaying: boolean;
@@ -26,6 +28,8 @@ interface SearchViewProps {
   onPlayTrack: (trackId: TrackId, queueIds?: TrackId[]) => void;
   onTogglePlay: () => void;
   onToggleLike: (trackId: TrackId) => void;
+  onToggleTrackInPlaylist: (playlistId: PlaylistId, track: Track) => void;
+  onCreatePlaylist: (name: string, initialTrack?: Track) => PlaylistId | null;
 }
 
 const GENRE_FILTER_CHIPS = [
@@ -41,6 +45,7 @@ const GENRE_FILTER_CHIPS = [
 export function SearchView({
   tracks,
   genres,
+  playlists,
   activeTrackId,
   likedTrackIds,
   isPlaying,
@@ -49,6 +54,8 @@ export function SearchView({
   onPlayTrack,
   onTogglePlay,
   onToggleLike,
+  onToggleTrackInPlaylist,
+  onCreatePlaylist,
 }: SearchViewProps) {
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -605,8 +612,8 @@ export function SearchView({
                     <th className="py-3 px-2">Title</th>
                     <th className="py-3 px-2 hidden md:table-cell">Album</th>
                     <th className="py-3 px-2 hidden sm:table-cell">BPM</th>
-                    <th className="py-3 px-2 w-12 text-center">
-                      <span className="sr-only">Like</span>
+                    <th className="py-3 px-2 w-24 text-center">
+                      <span className="sr-only">Save or add to playlist</span>
                     </th>
                     <th className="py-3 pl-2 pr-4 w-16 text-right">
                       <Clock3
@@ -719,27 +726,37 @@ export function SearchView({
                         </td>
 
                         <td className="py-2.5 px-2 text-center">
-                          <button
-                            type="button"
-                            onClick={() => onToggleLike(track.id)}
-                            aria-pressed={liked}
-                            aria-label={
-                              liked
-                                ? `Unlike ${track.title}`
-                                : `Like ${track.title}`
-                            }
-                            className="focus-ring size-10 rounded-full inline-flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
-                            style={{
-                              color: liked
-                                ? 'var(--accent-dynamic)'
-                                : 'var(--text-muted)',
-                            }}
-                          >
-                            <Heart
-                              className={`size-4 ${liked ? 'fill-current' : ''}`}
-                              aria-hidden="true"
+                          <div className="inline-flex items-center justify-center gap-0.5">
+                            <AddToPlaylistMenu
+                              track={track}
+                              playlists={playlists}
+                              isLiked={liked}
+                              onToggleLike={onToggleLike}
+                              onToggleTrackInPlaylist={onToggleTrackInPlaylist}
+                              onCreatePlaylist={onCreatePlaylist}
                             />
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() => onToggleLike(track.id)}
+                              aria-pressed={liked}
+                              aria-label={
+                                liked
+                                  ? `Unlike ${track.title}`
+                                  : `Like ${track.title}`
+                              }
+                              className="focus-ring size-9 rounded-full inline-flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
+                              style={{
+                                color: liked
+                                  ? 'var(--accent-dynamic)'
+                                  : 'var(--text-muted)',
+                              }}
+                            >
+                              <Heart
+                                className={`size-4 ${liked ? 'fill-current' : ''}`}
+                                aria-hidden="true"
+                              />
+                            </button>
+                          </div>
                         </td>
 
                         <td

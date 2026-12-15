@@ -4,9 +4,10 @@ import {
   type ReactNode,
   useMemo,
   useRef,
+  useState,
 } from 'react';
 import { Canvas } from '@react-three/fiber';
-import { Environment, Lightformer } from '@react-three/drei';
+import { Environment, Lightformer, PerformanceMonitor } from '@react-three/drei';
 import * as THREE from 'three';
 import { SoniqVinylCore } from './SoniqVinylCore';
 import type { AppMode, ScrollState, ThemeMode } from '../../types/soniq';
@@ -72,7 +73,10 @@ function WebGLFallback({
             : 'conic-gradient(from 90deg, rgba(16,185,129,0.18), rgba(15,15,20,0.45), rgba(139,92,246,0.18), rgba(16,185,129,0.18))',
         }}
       >
-        <div className="size-40 rounded-full border border-emerald-400/35 bg-linear-to-br from-emerald-500/25 via-transparent to-violet-500/25 backdrop-blur-2xl" />
+        <div
+          className="size-40 rounded-full border border-emerald-400/35 bg-linear-to-br from-emerald-500/25 via-transparent to-violet-500/25"
+          style={{ backgroundColor: 'var(--bg-surface)' }}
+        />
       </div>
     </div>
   );
@@ -116,6 +120,7 @@ export function SceneCanvas({
   const webglSupported = useMemo(() => detectWebGL(), []);
   const emeraldLightRef = useRef<THREE.PointLight>(null);
   const violetLightRef = useRef<THREE.PointLight>(null);
+  const [transmissionSamples, setTransmissionSamples] = useState<2 | 4>(4);
   const isLight = theme === 'light';
   const backdropOpacity = appMode === 'showcase' ? 1 : stageMode ? 0.85 : 0.18;
 
@@ -171,6 +176,18 @@ export function SceneCanvas({
             );
           }}
         >
+          <PerformanceMonitor
+            bounds={(refreshrate) => [48, Math.max(52, refreshrate - 4)]}
+            onDecline={() => setTransmissionSamples(2)}
+            onIncline={() => setTransmissionSamples(4)}
+            onChange={({ fps }) => {
+              if (fps > 0 && fps < 50) {
+                setTransmissionSamples(2);
+              } else if (fps >= 55) {
+                setTransmissionSamples(4);
+              }
+            }}
+          />
           {/* Theme-Reactive Lighting Rig */}
           <ambientLight intensity={isLight ? 1.15 : 0.35} />
           <directionalLight
@@ -235,6 +252,7 @@ export function SceneCanvas({
             isPlaying={isPlaying}
             bpm={bpm}
             spatialEnabled={spatialEnabled}
+            transmissionSamples={transmissionSamples}
             dynamicPrimaryHex={dynamicPrimaryHex}
             dynamicSecondaryHex={dynamicSecondaryHex}
             emeraldLightRef={emeraldLightRef}

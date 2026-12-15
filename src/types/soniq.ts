@@ -8,12 +8,7 @@ export type MoodPromptId =
   | 'analog-warmth'
   | 'spatial-drift';
 
-export type PlaylistId =
-  | 'midnight-coding'
-  | 'neon-drift'
-  | 'deep-focus-24bit'
-  | 'acoustic-rain'
-  | 'liked-songs';
+export type PlaylistId = string;
 
 export type LibraryFilter = 'all' | 'playlists' | 'lossless' | 'ai-mixes';
 
@@ -60,13 +55,14 @@ export interface Track {
 }
 
 export interface Playlist {
-  id: Exclude<PlaylistId, 'liked-songs'>;
+  id: PlaylistId;
   title: string;
   subtitle: string;
   description: string;
   category: Exclude<LibraryFilter, 'all'>;
   isLossless: boolean;
   isAiMix: boolean;
+  isCustom?: boolean;
   accentHex: string;
   secondaryHex: string;
   coverGradient: string;

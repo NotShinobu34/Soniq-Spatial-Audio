@@ -1,10 +1,12 @@
+import type { RefObject } from 'react';
 import { Minimize2, Moon, Sparkles, Sun } from 'lucide-react';
 import type { ThemeMode, Track } from '../../types/soniq';
 import { KaraokeLyricsList } from './KaraokeLyricsList';
 
 interface StageModeOverlayProps {
   track: Track | null;
-  currentTimeSec: number;
+  playbackTimeRef: RefObject<number>;
+  seekVersion: number;
   isPlaying: boolean;
   spatialEnabled: boolean;
   lyricsLoading?: boolean;
@@ -17,7 +19,8 @@ interface StageModeOverlayProps {
 
 export function StageModeOverlay({
   track,
-  currentTimeSec,
+  playbackTimeRef,
+  seekVersion,
   isPlaying,
   spatialEnabled,
   lyricsLoading = false,
@@ -96,8 +99,25 @@ export function StageModeOverlay({
         <div className="hidden lg:block lg:col-span-6" aria-hidden="true" />
 
         {/* Right: Clean Synced Karaoke Lyrics & Track Telemetry */}
-        <div className="lg:col-span-6 flex flex-col min-h-[30vh] max-h-[44vh] lg:max-h-[58vh] soniq-glass rounded-3xl p-5 sm:p-7">
-          <div className="flex items-center justify-between gap-2 pb-4 border-b border-[var(--border-hairline)]">
+        <div
+          className="lg:col-span-6 flex flex-col min-h-[30vh] max-h-[44vh] lg:max-h-[58vh] soniq-glass rounded-3xl p-5 sm:p-7 relative overflow-hidden"
+          style={{
+            boxShadow: track
+              ? '0 24px 60px -18px var(--accent-dynamic-glow), var(--shadow-card)'
+              : undefined,
+          }}
+        >
+          {track && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -top-20 right-0 size-56 rounded-full opacity-25 transition-colors duration-700"
+              style={{
+                background:
+                  'radial-gradient(circle, var(--accent-dynamic) 0%, transparent 70%)',
+              }}
+            />
+          )}
+          <div className="relative z-10 flex items-center justify-between gap-2 pb-4 border-b border-[var(--border-hairline)]">
             <div className="min-w-0">
               <div
                 className="inline-flex items-center gap-1.5 font-mono-tabular text-[11px] uppercase tracking-wider"
@@ -125,7 +145,9 @@ export function StageModeOverlay({
               trackId={track.id}
               lyrics={track.lyrics}
               lyricsSource={track.lyricsSource}
-              currentTimeSec={currentTimeSec}
+              playbackTimeRef={playbackTimeRef}
+              seekVersion={seekVersion}
+              isPlaying={isPlaying}
               lyricsLoading={lyricsLoading}
               reducedMotion={reducedMotion}
               onSeek={onSeek}
@@ -135,7 +157,9 @@ export function StageModeOverlay({
             <KaraokeLyricsList
               trackId="idle"
               lyrics={[]}
-              currentTimeSec={0}
+              playbackTimeRef={playbackTimeRef}
+              seekVersion={seekVersion}
+              isPlaying={false}
               reducedMotion={reducedMotion}
               onSeek={onSeek}
               compact

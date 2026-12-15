@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
 import {
   Headphones,
   ListMusic,
@@ -23,7 +23,8 @@ interface SandboxChapterProps {
   activeTrack: Track | null;
   canPlay: boolean;
   isPlaying: boolean;
-  currentTimeSec: number;
+  playbackTimeRef: RefObject<number>;
+  seekVersion: number;
   spatialEnabled: boolean;
   isMuted: boolean;
   selectedMoodId: MoodPromptId;
@@ -59,7 +60,8 @@ export function SandboxChapter({
   activeTrack,
   canPlay,
   isPlaying,
-  currentTimeSec,
+  playbackTimeRef,
+  seekVersion,
   spatialEnabled,
   isMuted,
   selectedMoodId,
@@ -75,6 +77,10 @@ export function SandboxChapter({
   const [customPrompt, setCustomPrompt] = useState('');
   const barRefs = useRef<(HTMLDivElement | null)[]>([]);
   const spectrumBinsRef = useRef<number[]>(new Array(BAR_COUNT).fill(0.12));
+  const scrubberRef = useRef<HTMLInputElement>(null);
+  const elapsedRef = useRef<HTMLSpanElement>(null);
+  const isScrubbingRef = useRef(false);
+  const lastSecondRef = useRef(-1);
 
   const activeMood = useMemo(
     () => MOOD_PROMPTS.find((m) => m.id === selectedMoodId) ?? MOOD_PROMPTS[0],
@@ -136,9 +142,48 @@ export function SandboxChapter({
   };
 
   const displayTrack = activeTrack ?? tracks[0];
-  const progressPct = activeTrack
-    ? Math.min(100, Math.max(0, (currentTimeSec / activeTrack.durationSec) * 100))
-    : 0;
+
+  // Drive sandbox timeline scrubber + timecode via requestAnimationFrame refs
+  useEffect(() => {
+    const durationSec = Math.max(1, displayTrack.durationSec);
+
+    const syncDom = (sec: number) => {
+      const clamped = activeTrack
+        ? Math.max(0, Math.min(sec, durationSec))
+        : 0;
+      const whole = Math.floor(clamped);
+      const pct = activeTrack
+        ? Math.min(100, Math.max(0, (clamped / durationSec) * 100))
+        : 0;
+
+      if (elapsedRef.current && lastSecondRef.current !== whole) {
+        lastSecondRef.current = whole;
+        elapsedRef.current.textContent = formatTimecode(clamped);
+      }
+      if (scrubberRef.current) {
+        scrubberRef.current.style.background = `linear-gradient(90deg, var(--accent-emerald) ${pct.toFixed(
+          2
+        )}%, var(--border-strong) ${pct.toFixed(2)}%)`;
+        if (!isScrubbingRef.current) {
+          scrubberRef.current.value = String(whole);
+        }
+      }
+    };
+
+    lastSecondRef.current = -1;
+    syncDom(playbackTimeRef.current);
+
+    if (!isPlaying || !activeTrack) return;
+
+    let rafId = 0;
+    const tick = () => {
+      const t = audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+      syncDom(t);
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeTrack, displayTrack.durationSec, isPlaying, playbackTimeRef, seekVersion]);
 
   return (
     <section
@@ -331,19 +376,27 @@ export function SandboxChapter({
               <div className="space-y-2">
                 <div className="relative flex items-center">
                   <input
+                    ref={scrubberRef}
                     type="range"
                     disabled={!activeTrack}
                     min={0}
                     max={displayTrack.durationSec}
-                    value={activeTrack ? Math.floor(currentTimeSec) : 0}
+                    defaultValue={0}
+                    onPointerDown={() => {
+                      isScrubbingRef.current = true;
+                    }}
+                    onPointerUp={() => {
+                      isScrubbingRef.current = false;
+                    }}
+                    onPointerCancel={() => {
+                      isScrubbingRef.current = false;
+                    }}
                     onChange={(e) => onScrub(Number(e.target.value))}
                     aria-label="Seek track timeline"
-                    aria-valuetext={`${formatTimecode(
-                      activeTrack ? currentTimeSec : 0
-                    )} of ${formatTimecode(displayTrack.durationSec)}`}
                     className="focus-ring soniq-range w-full disabled:opacity-45 disabled:cursor-not-allowed"
                     style={{
-                      background: `linear-gradient(90deg, var(--accent-emerald) ${progressPct}%, var(--border-strong) ${progressPct}%)`,
+                      background:
+                        'linear-gradient(90deg, var(--accent-emerald) 0%, var(--border-strong) 0%)',
                       accentColor: 'var(--accent-emerald)',
                     }}
                   />
@@ -352,7 +405,7 @@ export function SandboxChapter({
                   className="flex items-center justify-between font-mono-tabular text-xs"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  <span>{formatTimecode(activeTrack ? currentTimeSec : 0)}</span>
+                  <span ref={elapsedRef}>00:00</span>
                   <span>{displayTrack.moodLabel}</span>
                   <span>{formatTimecode(displayTrack.durationSec)}</span>
                 </div>

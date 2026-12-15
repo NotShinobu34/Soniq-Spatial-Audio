@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type DragEvent } from 'react';
+import { useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
 import {
   Clock3,
   FolderPlus,
@@ -6,7 +6,9 @@ import {
   Heart,
   Pause,
   Play,
+  Plus,
   Sparkles,
+  Trash2,
   Wand2,
 } from 'lucide-react';
 import type {
@@ -18,6 +20,7 @@ import type {
   Track,
   TrackId,
 } from '../../types/soniq';
+import { AddToPlaylistMenu } from './AddToPlaylistMenu';
 import { EqualizerBars } from './EqualizerBars';
 import { formatTimeShort } from './NowPlayingBar';
 import { TrackArtwork } from './TrackArtwork';
@@ -42,6 +45,9 @@ interface PlaylistViewProps {
   onOpenPlaylist: (playlistId: PlaylistId) => void;
   onSelectMood: (moodId: MoodPromptId) => void;
   onImportLocalFiles: (files: FileList | File[]) => void;
+  onToggleTrackInPlaylist: (playlistId: PlaylistId, track: Track) => void;
+  onCreatePlaylist: (name: string, initialTrack?: Track) => PlaylistId | null;
+  onDeletePlaylist: (playlistId: PlaylistId) => void;
 }
 
 export function PlaylistView({
@@ -64,10 +70,27 @@ export function PlaylistView({
   onOpenPlaylist,
   onSelectMood,
   onImportLocalFiles,
+  onToggleTrackInPlaylist,
+  onCreatePlaylist,
+  onDeletePlaylist,
 }: PlaylistViewProps) {
   const [aiReorder, setAiReorder] = useState(false);
   const [isDragActive, setIsDragActive] = useState(false);
+  const [creatingPlaylist, setCreatingPlaylist] = useState(false);
+  const [newPlaylistName, setNewPlaylistName] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleLibraryCreatePlaylist = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = newPlaylistName.trim();
+    if (!trimmed) return;
+    const createdId = onCreatePlaylist(trimmed);
+    setNewPlaylistName('');
+    setCreatingPlaylist(false);
+    if (createdId) {
+      onOpenPlaylist(createdId);
+    }
+  };
 
   const activePlaylist = useMemo(
     () => playlists.find((p) => p.id === playlistId) ?? null,
@@ -84,18 +107,25 @@ export function PlaylistView({
       return allTracks.filter((t) => likedTrackIds.has(t.id));
     }
     if (activePlaylist) {
-      // Populate curated playlists with real Audius streams when available
-      if (trendingTracks.length > 0) {
-        const idx = playlists.findIndex((p) => p.id === activePlaylist.id);
-        const start = Math.max(0, idx) * 4;
-        const slice = trendingTracks.slice(start, start + 5);
-        if (slice.length > 0) return slice;
-        return trendingTracks.slice(0, 5);
-      }
       const map = new Map(allTracks.map((t) => [t.id, t]));
-      return activePlaylist.trackIds
+      const resolved = activePlaylist.trackIds
         .map((id) => map.get(id))
         .filter((t): t is Track => Boolean(t));
+
+      if (activePlaylist.isCustom) {
+        return resolved;
+      }
+
+      // Built-in playlists: preserve user-added tracks + backfill playable official streams
+      const userAddedPlayable = resolved.filter((t) => Boolean(t.audioUrl));
+      if (userAddedPlayable.length > 0 || trendingTracks.length === 0) {
+        return resolved;
+      }
+
+      const idx = playlists.findIndex((p) => p.id === activePlaylist.id);
+      const start = Math.max(0, idx) * 4;
+      const slice = trendingTracks.slice(start, start + 5);
+      return slice.length > 0 ? slice : trendingTracks.slice(0, 5);
     }
     return allTracks;
   }, [activePlaylist, allTracks, likedTrackIds, playlistId, playlists, trendingTracks]);
@@ -149,7 +179,26 @@ export function PlaylistView({
             </p>
           </div>
 
-          <div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setCreatingPlaylist((prev) => !prev)}
+              aria-expanded={creatingPlaylist}
+              className="focus-ring h-11 px-4 rounded-full border text-xs font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
+              style={{
+                backgroundColor: creatingPlaylist
+                  ? 'rgba(139, 92, 246, 0.16)'
+                  : 'var(--bg-surface-elevated)',
+                borderColor: creatingPlaylist
+                  ? 'rgba(139, 92, 246, 0.45)'
+                  : 'var(--border-hairline)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <Plus className="size-4" aria-hidden="true" />
+              <span>Create New Playlist</span>
+            </button>
+
             <input
               ref={fileInputRef}
               type="file"
@@ -179,6 +228,56 @@ export function PlaylistView({
             </button>
           </div>
         </div>
+
+        {creatingPlaylist && (
+          <form
+            onSubmit={handleLibraryCreatePlaylist}
+            className="soniq-glass rounded-2xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-3"
+          >
+            <input
+              type="text"
+              autoFocus
+              value={newPlaylistName}
+              onChange={(e) => setNewPlaylistName(e.target.value)}
+              placeholder="Name your new playlist (e.g., Late Night Synths)…"
+              maxLength={40}
+              aria-label="New playlist title"
+              className="focus-ring flex-1 h-10 px-3.5 rounded-xl border text-sm"
+              style={{
+                backgroundColor: 'var(--bg-pill)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-primary)',
+              }}
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatingPlaylist(false);
+                  setNewPlaylistName('');
+                }}
+                className="focus-ring h-10 px-4 rounded-xl border text-xs font-medium cursor-pointer"
+                style={{
+                  borderColor: 'var(--border-hairline)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!newPlaylistName.trim()}
+                className="focus-ring h-10 px-5 rounded-xl text-xs font-semibold text-white disabled:opacity-45 cursor-pointer"
+                style={{
+                  background:
+                    'linear-gradient(135deg, var(--accent-emerald) 0%, var(--accent-emerald-deep) 100%)',
+                }}
+              >
+                Create Playlist
+              </button>
+            </div>
+          </form>
+        )}
 
         {/* Drag-and-Drop Local MP3 / WAV / FLAC Zone */}
         <div
@@ -306,6 +405,15 @@ export function PlaylistView({
                         </div>
                       </div>
                     </button>
+
+                    <AddToPlaylistMenu
+                      track={track}
+                      playlists={playlists}
+                      isLiked={liked}
+                      onToggleLike={onToggleLike}
+                      onToggleTrackInPlaylist={onToggleTrackInPlaylist}
+                      onCreatePlaylist={onCreatePlaylist}
+                    />
 
                     <button
                       type="button"
@@ -462,7 +570,7 @@ export function PlaylistView({
           />
 
           <div className="space-y-2.5 min-w-0 flex-1">
-            <div className="inline-flex items-center gap-2 font-mono-tabular text-[11px] uppercase tracking-widest bg-white/15 backdrop-blur-md px-3 py-1 rounded-full">
+            <div className="inline-flex items-center gap-2 font-mono-tabular text-[11px] uppercase tracking-widest bg-white/20 px-3 py-1 rounded-full">
               <Sparkles className="size-3.5" aria-hidden="true" />
               <span>
                 {playlistId === 'liked-songs'
@@ -550,6 +658,23 @@ export function PlaylistView({
               AI Mood Reorder: {aiReorder ? activeMood.label : 'OFF'}
             </span>
           </button>
+
+          {activePlaylist?.isCustom && (
+            <button
+              type="button"
+              onClick={() => onDeletePlaylist(activePlaylist.id)}
+              aria-label={`Delete playlist ${activePlaylist.title}`}
+              className="focus-ring h-11 px-4 rounded-full border text-xs font-medium inline-flex items-center gap-2 transition-colors hover:bg-red-500/15 cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-pill)',
+                borderColor: 'var(--border-hairline)',
+                color: '#f87171',
+              }}
+            >
+              <Trash2 className="size-3.5" aria-hidden="true" />
+              <span>Delete Playlist</span>
+            </button>
+          )}
         </div>
 
         {aiReorder && (
@@ -587,11 +712,14 @@ export function PlaylistView({
       {displayedTracks.length === 0 ? (
         <div className="soniq-glass rounded-2xl p-8 text-center space-y-2">
           <p className="font-display font-semibold text-base">
-            No liked tracks yet
+            {playlistId === 'liked-songs'
+              ? 'No liked tracks yet'
+              : 'This playlist is empty'}
           </p>
           <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-            Tap the heart icon on any track or inside the Now Playing bar to save
-            it here.
+            {playlistId === 'liked-songs'
+              ? 'Tap the heart icon on any track or inside the Now Playing bar to save it here.'
+              : 'Use the Add to Playlist button on any track in Search or Library to add songs.'}
           </p>
         </div>
       ) : (
@@ -610,8 +738,8 @@ export function PlaylistView({
                   <th className="py-3 px-2">Title</th>
                   <th className="py-3 px-2 hidden md:table-cell">Album</th>
                   <th className="py-3 px-2 hidden sm:table-cell">BPM</th>
-                  <th className="py-3 px-2 w-12 text-center">
-                    <span className="sr-only">Like</span>
+                  <th className="py-3 px-2 w-24 text-center">
+                    <span className="sr-only">Save or add to playlist</span>
                   </th>
                   <th className="py-3 pl-2 pr-4 w-16 text-right">
                     <Clock3
@@ -750,27 +878,37 @@ export function PlaylistView({
                       </td>
 
                       <td className="py-2.5 px-2 text-center">
-                        <button
-                          type="button"
-                          onClick={() => onToggleLike(track.id)}
-                          aria-pressed={liked}
-                          aria-label={
-                            liked
-                              ? `Remove ${track.title} from Liked Songs`
-                              : `Save ${track.title} to Liked Songs`
-                          }
-                          className="focus-ring size-10 rounded-full inline-flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
-                          style={{
-                            color: liked
-                              ? 'var(--accent-emerald)'
-                              : 'var(--text-muted)',
-                          }}
-                        >
-                          <Heart
-                            className={`size-4 ${liked ? 'fill-current' : ''}`}
-                            aria-hidden="true"
+                        <div className="inline-flex items-center justify-center gap-0.5">
+                          <AddToPlaylistMenu
+                            track={track}
+                            playlists={playlists}
+                            isLiked={liked}
+                            onToggleLike={onToggleLike}
+                            onToggleTrackInPlaylist={onToggleTrackInPlaylist}
+                            onCreatePlaylist={onCreatePlaylist}
                           />
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => onToggleLike(track.id)}
+                            aria-pressed={liked}
+                            aria-label={
+                              liked
+                                ? `Remove ${track.title} from Liked Songs`
+                                : `Save ${track.title} to Liked Songs`
+                            }
+                            className="focus-ring size-9 rounded-full inline-flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
+                            style={{
+                              color: liked
+                                ? 'var(--accent-emerald)'
+                                : 'var(--text-muted)',
+                            }}
+                          >
+                            <Heart
+                              className={`size-4 ${liked ? 'fill-current' : ''}`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        </div>
                       </td>
 
                       <td

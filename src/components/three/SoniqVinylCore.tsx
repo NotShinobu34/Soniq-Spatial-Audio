@@ -21,6 +21,7 @@ interface SoniqVinylCoreProps {
   isPlaying: boolean;
   bpm: number;
   spatialEnabled: boolean;
+  transmissionSamples: number;
   dynamicPrimaryHex: string;
   dynamicSecondaryHex: string;
   emeraldLightRef: RefObject<THREE.PointLight | null>;
@@ -70,6 +71,7 @@ export function SoniqVinylCore({
   isPlaying,
   bpm,
   spatialEnabled,
+  transmissionSamples,
   dynamicPrimaryHex,
   dynamicSecondaryHex,
   emeraldLightRef,
@@ -82,6 +84,9 @@ export function SoniqVinylCore({
   const vinylMaterialRef =
     useRef<ComponentRef<typeof MeshTransmissionMaterial>>(null);
   const collarMaterialRef = useRef<THREE.MeshStandardMaterial>(null);
+  const trackRingMatARef = useRef<THREE.MeshBasicMaterial>(null);
+  const trackRingMatBRef = useRef<THREE.MeshBasicMaterial>(null);
+  const spatialRingMatRef = useRef<THREE.MeshBasicMaterial>(null);
   const targetColorA = useMemo(() => new THREE.Color('#10b981'), []);
   const targetColorB = useMemo(() => new THREE.Color('#8b5cf6'), []);
 
@@ -353,6 +358,16 @@ export function SoniqVinylCore({
       collarMaterialRef.current.emissive.lerp(targetColorA, 0.08);
     }
 
+    if (trackRingMatARef.current) {
+      trackRingMatARef.current.color.lerp(targetColorA, 0.08);
+    }
+    if (trackRingMatBRef.current) {
+      trackRingMatBRef.current.color.lerp(targetColorB, 0.08);
+    }
+    if (spatialRingMatRef.current && spatialEnabled) {
+      spatialRingMatRef.current.color.lerp(targetColorA, 0.08);
+    }
+
     if (emeraldLightRef.current) {
       const baseEmerald = isLight ? 14 : 22;
       const targetEmerald =
@@ -398,7 +413,7 @@ export function SoniqVinylCore({
           <MeshTransmissionMaterial
             ref={vinylMaterialRef}
             backside={false}
-            samples={6}
+            samples={transmissionSamples}
             resolution={512}
             transmission={isLight ? 0.92 : 0.88}
             roughness={isLight ? 0.14 : 0.18}
@@ -446,6 +461,7 @@ export function SoniqVinylCore({
         <mesh position={[0, 0, 0.045]}>
           <ringGeometry args={[1.38, 1.392, 96]} />
           <meshBasicMaterial
+            ref={trackRingMatARef}
             color={isLight ? '#059669' : '#34d399'}
             transparent
             opacity={0.42}
@@ -455,6 +471,7 @@ export function SoniqVinylCore({
         <mesh position={[0, 0, -0.045]}>
           <ringGeometry args={[1.68, 1.692, 96]} />
           <meshBasicMaterial
+            ref={trackRingMatBRef}
             color="#8b5cf6"
             transparent
             opacity={0.38}
@@ -467,6 +484,7 @@ export function SoniqVinylCore({
       <mesh ref={spatialRingRef} rotation={[0.18, 0.12, 0]}>
         <torusGeometry args={[2.46, 0.006, 12, 128]} />
         <meshBasicMaterial
+          ref={spatialRingMatRef}
           color={spatialEnabled ? '#10b981' : '#64748b'}
           transparent
           opacity={spatialEnabled ? (isLight ? 0.35 : 0.45) : 0.12}

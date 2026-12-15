@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type RefObject } from 'react';
 import { ArrowLeft, Maximize2, Menu, Moon, Sun } from 'lucide-react';
-import { GENRE_TILES, MOOD_PROMPTS, PLAYLISTS } from '../../data/tracks';
+import { GENRE_TILES, MOOD_PROMPTS } from '../../data/tracks';
 import type { EqSettings } from '../../lib/audioEngine';
 import type {
   LibraryFilter,
   MoodPromptId,
   PlayerNavView,
+  Playlist,
   PlaylistId,
   RepeatMode,
   ThemeMode,
@@ -17,6 +18,7 @@ import { LyricsView } from './LyricsView';
 import { NowPlayingBar } from './NowPlayingBar';
 import { PlayerSidebar } from './PlayerSidebar';
 import { PlaylistView } from './PlaylistView';
+import { QueueDrawer } from './QueueDrawer';
 import { SearchView } from './SearchView';
 import { StageModeOverlay } from './StageModeOverlay';
 
@@ -25,13 +27,16 @@ interface WebPlayerShellProps {
   allTracks: Track[];
   trendingTracks: Track[];
   localTracks: Track[];
+  playlists: Playlist[];
+  upNextTracks: Track[];
   isLoadingTrending: boolean;
   lyricsLoading: boolean;
   activeTrack: Track | null;
   canPlay: boolean;
   playbackNotice: string | null;
   isPlaying: boolean;
-  currentTimeSec: number;
+  playbackTimeRef: RefObject<number>;
+  seekVersion: number;
   spatialEnabled: boolean;
   isMuted: boolean;
   volume: number;
@@ -53,6 +58,11 @@ interface WebPlayerShellProps {
   onStepTrack: (dir: 1 | -1) => void;
   onScrub: (sec: number) => void;
   onToggleLike: (trackId: TrackId) => void;
+  onToggleTrackInPlaylist: (playlistId: PlaylistId, track: Track) => void;
+  onCreatePlaylist: (name: string, initialTrack?: Track) => PlaylistId | null;
+  onDeletePlaylist: (playlistId: PlaylistId) => void;
+  onRemoveFromQueue: (trackId: TrackId) => void;
+  onClearQueue: () => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleAutomix: () => void;
@@ -71,13 +81,16 @@ export function WebPlayerShell({
   allTracks,
   trendingTracks,
   localTracks,
+  playlists,
+  upNextTracks,
   isLoadingTrending,
   lyricsLoading,
   activeTrack,
   canPlay,
   playbackNotice,
   isPlaying,
-  currentTimeSec,
+  playbackTimeRef,
+  seekVersion,
   spatialEnabled,
   isMuted,
   volume,
@@ -99,6 +112,11 @@ export function WebPlayerShell({
   onStepTrack,
   onScrub,
   onToggleLike,
+  onToggleTrackInPlaylist,
+  onCreatePlaylist,
+  onDeletePlaylist,
+  onRemoveFromQueue,
+  onClearQueue,
   onToggleShuffle,
   onCycleRepeat,
   onToggleAutomix,
@@ -118,44 +136,31 @@ export function WebPlayerShell({
     useState<Exclude<PlayerNavView, 'lyrics'>>('home');
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>('all');
   const [eqOpen, setEqOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
 
   const isLight = theme === 'light';
   const lyricsActive = !stageMode && activeView === 'lyrics';
 
-  // Escape exits 3D Stage Mode or closes EQ drawer; Space toggles playback outside inputs
+  // Escape closes Queue, EQ, or exits 3D Stage Mode
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (stageMode) {
-          onSetStageMode(false);
-          return;
-        }
-        if (eqOpen) {
-          setEqOpen(false);
-          return;
-        }
+      if (e.key !== 'Escape') return;
+      if (queueOpen) {
+        setQueueOpen(false);
+        return;
       }
-
-      if (e.code === 'Space') {
-        const target = e.target as HTMLElement | null;
-        const tag = target?.tagName;
-        if (
-          tag === 'INPUT' ||
-          tag === 'TEXTAREA' ||
-          tag === 'BUTTON' ||
-          tag === 'SELECT' ||
-          target?.isContentEditable
-        ) {
-          return;
-        }
-        e.preventDefault();
-        onTogglePlay();
+      if (eqOpen) {
+        setEqOpen(false);
+        return;
+      }
+      if (stageMode) {
+        onSetStageMode(false);
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [eqOpen, onSetStageMode, onTogglePlay, stageMode]);
+  }, [eqOpen, onSetStageMode, queueOpen, stageMode]);
 
   const handleSelectView = (view: PlayerNavView) => {
     if (stageMode) {
@@ -190,7 +195,8 @@ export function WebPlayerShell({
       {stageMode ? (
         <StageModeOverlay
           track={activeTrack}
-          currentTimeSec={currentTimeSec}
+          playbackTimeRef={playbackTimeRef}
+          seekVersion={seekVersion}
           isPlaying={isPlaying}
           spatialEnabled={spatialEnabled}
           lyricsLoading={lyricsLoading}
@@ -211,23 +217,29 @@ export function WebPlayerShell({
             activeView={activeView}
             activePlaylistId={activePlaylistId}
             libraryFilter={libraryFilter}
-            playlists={PLAYLISTS}
+            playlists={playlists}
             likedCount={likedTrackIds.size}
             isPlaying={isPlaying}
             stageMode={stageMode}
             onSelectView={handleSelectView}
             onSelectPlaylist={handleOpenPlaylist}
             onChangeFilter={(filter) => setLibraryFilter(filter)}
+            onCreatePlaylist={(name) => onCreatePlaylist(name)}
             onEnterStageMode={() => onSetStageMode(true)}
             onBackToShowcase={onBackToShowcase}
           />
 
           {/* Zone 2: Main Center Scrollable View */}
           <div className="flex-1 min-w-0 soniq-glass rounded-2xl flex flex-col overflow-hidden">
-            {/* Workspace Top Utility Bar */}
+            {/* Workspace Top Utility Bar with Dynamic Album-Art Header Glow */}
             <div
-              className="shrink-0 px-4 sm:px-6 py-3 border-b flex items-center justify-between gap-3"
-              style={{ borderColor: 'var(--border-hairline)' }}
+              className="shrink-0 px-4 sm:px-6 py-3 border-b flex items-center justify-between gap-3 transition-[background] duration-500"
+              style={{
+                borderColor: 'var(--border-hairline)',
+                background: activeTrack
+                  ? 'linear-gradient(90deg, var(--accent-dynamic-glow) 0%, transparent 62%)'
+                  : undefined,
+              }}
             >
               <div className="flex items-center gap-2 min-w-0">
                 <button
@@ -264,7 +276,7 @@ export function WebPlayerShell({
                     {activeView === 'playlist'
                       ? activePlaylistId === 'liked-songs'
                         ? 'Liked Songs'
-                        : PLAYLISTS.find((p) => p.id === activePlaylistId)?.title ??
+                        : playlists.find((p) => p.id === activePlaylistId)?.title ??
                           'Playlist'
                       : activeView === 'lyrics'
                       ? 'Now Playing · Synced Lyrics'
@@ -349,7 +361,7 @@ export function WebPlayerShell({
                   tracks={allTracks}
                   trendingTracks={trendingTracks}
                   isLoadingTrending={isLoadingTrending}
-                  playlists={PLAYLISTS}
+                  playlists={playlists}
                   moodPrompts={MOOD_PROMPTS}
                   activeTrackId={activeTrack?.id ?? null}
                   selectedMoodId={selectedMoodId}
@@ -359,7 +371,7 @@ export function WebPlayerShell({
                   onOpenPlaylist={handleOpenPlaylist}
                   onSelectMoodMix={(moodId) => {
                     onSelectMoodMix(moodId);
-                    const matching = PLAYLISTS.find((p) =>
+                    const matching = playlists.find((p) =>
                       moodId === 'kinetic-drive'
                         ? p.id === 'neon-drift'
                         : moodId === 'analog-warmth'
@@ -379,6 +391,7 @@ export function WebPlayerShell({
                 <SearchView
                   tracks={allTracks}
                   genres={GENRE_TILES}
+                  playlists={playlists}
                   activeTrackId={activeTrack?.id ?? null}
                   likedTrackIds={likedTrackIds}
                   isPlaying={isPlaying}
@@ -387,6 +400,8 @@ export function WebPlayerShell({
                   onPlayTrack={onPlayTrack}
                   onTogglePlay={onTogglePlay}
                   onToggleLike={onToggleLike}
+                  onToggleTrackInPlaylist={onToggleTrackInPlaylist}
+                  onCreatePlaylist={onCreatePlaylist}
                 />
               )}
 
@@ -394,7 +409,7 @@ export function WebPlayerShell({
                 <PlaylistView
                   mode={activeView === 'library' ? 'library' : 'playlist'}
                   playlistId={activePlaylistId}
-                  playlists={PLAYLISTS}
+                  playlists={playlists}
                   allTracks={allTracks}
                   trendingTracks={trendingTracks}
                   localTracks={localTracks}
@@ -411,13 +426,20 @@ export function WebPlayerShell({
                   onOpenPlaylist={handleOpenPlaylist}
                   onSelectMood={onSelectMoodMix}
                   onImportLocalFiles={onImportLocalFiles}
+                  onToggleTrackInPlaylist={onToggleTrackInPlaylist}
+                  onCreatePlaylist={onCreatePlaylist}
+                  onDeletePlaylist={(id) => {
+                    onDeletePlaylist(id);
+                    setActiveView('library');
+                  }}
                 />
               )}
 
               {activeView === 'lyrics' && (
                 <LyricsView
                   track={activeTrack}
-                  currentTimeSec={currentTimeSec}
+                  playbackTimeRef={playbackTimeRef}
+                  seekVersion={seekVersion}
                   isPlaying={isPlaying}
                   isLiked={activeTrack ? likedTrackIds.has(activeTrack.id) : false}
                   lyricsLoading={lyricsLoading}
@@ -432,12 +454,26 @@ export function WebPlayerShell({
         </div>
       )}
 
+      {/* Slide-out Play Queue Drawer */}
+      <QueueDrawer
+        open={queueOpen}
+        activeTrack={activeTrack}
+        upNextTracks={upNextTracks}
+        isPlaying={isPlaying}
+        reducedMotion={reducedMotion}
+        onPlayTrack={(id) => onPlayTrack(id)}
+        onRemoveFromQueue={onRemoveFromQueue}
+        onClearQueue={onClearQueue}
+        onClose={() => setQueueOpen(false)}
+      />
+
       {/* Zone 3: Persistent Bottom Player Dock (includes floating 5-Band EQ Popover) */}
       <NowPlayingBar
         activeTrack={activeTrack}
         canPlay={canPlay}
         isPlaying={isPlaying}
-        currentTimeSec={currentTimeSec}
+        playbackTimeRef={playbackTimeRef}
+        seekVersion={seekVersion}
         isLiked={activeTrack ? likedTrackIds.has(activeTrack.id) : false}
         shuffle={shuffle}
         repeat={repeat}
@@ -446,6 +482,8 @@ export function WebPlayerShell({
         eq={eq}
         spatialEnabled={spatialEnabled}
         lyricsActive={lyricsActive}
+        queueOpen={queueOpen}
+        queueCount={upNextTracks.length}
         stageMode={stageMode}
         volume={volume}
         isMuted={isMuted}
@@ -458,12 +496,17 @@ export function WebPlayerShell({
         onToggleAutomix={onToggleAutomix}
         onToggleEq={() => {
           if (stageMode) onSetStageMode(false);
+          setQueueOpen(false);
           setEqOpen((prev) => !prev);
         }}
         onCloseEq={() => setEqOpen(false)}
         onChangeEq={onChangeEq}
         onToggleSpatial={onToggleSpatial}
         onToggleLyrics={handleToggleLyrics}
+        onToggleQueue={() => {
+          setEqOpen(false);
+          setQueueOpen((prev) => !prev);
+        }}
         onToggleStageMode={onToggleStageMode}
         onChangeVolume={onChangeVolume}
         onToggleMute={onToggleMute}
