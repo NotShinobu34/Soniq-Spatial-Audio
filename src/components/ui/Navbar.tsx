@@ -1,5 +1,5 @@
 import type { RefObject } from 'react';
-import { AudioLines, Moon, Sun } from 'lucide-react';
+import { AudioLines, Disc3, Moon, Sun } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { ThemeMode } from '../../types/soniq';
 
@@ -7,6 +7,7 @@ interface NavbarProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
   onNavigate: (sectionId: string) => void;
+  onOpenWebPlayer: () => void;
   isPlaying: boolean;
   activeChapter: number;
   scrollProgressRef: RefObject<HTMLDivElement | null>;
@@ -23,6 +24,7 @@ export function Navbar({
   theme,
   onToggleTheme,
   onNavigate,
+  onOpenWebPlayer,
   isPlaying,
   activeChapter,
   scrollProgressRef,
@@ -77,7 +79,7 @@ export function Navbar({
               SONIQ
             </span>
             <span
-              className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-mono-tabular uppercase px-2 py-0.5 rounded-full border"
+              className="hidden md:inline-flex items-center justify-center gap-1.5 min-w-[118px] text-[11px] font-mono-tabular uppercase px-2.5 py-0.5 rounded-full border whitespace-nowrap"
               style={{
                 borderColor: 'var(--border-hairline)',
                 color: isPlaying
@@ -87,7 +89,7 @@ export function Navbar({
               }}
             >
               <span
-                className={`size-1.5 rounded-full ${isPlaying ? 'animate-pulse' : ''}`}
+                className={`size-1.5 rounded-full ${isPlaying ? 'animate-pulse motion-reduce:animate-none' : ''}`}
                 style={{
                   backgroundColor: isPlaying
                     ? 'var(--accent-emerald)'
@@ -152,7 +154,7 @@ export function Navbar({
                   ? 'Switch to Midnight Studio (Dark)'
                   : 'Switch to Alabaster Vinyl (Light)'
               }
-              className="focus-ring relative h-10 min-w-[44px] sm:px-3.5 px-2.5 rounded-full flex items-center gap-2 border transition-colors duration-200 cursor-pointer"
+              className="focus-ring relative h-11 min-w-[44px] sm:px-3.5 px-2.5 rounded-full flex items-center justify-center gap-2 border transition-colors duration-200 cursor-pointer"
               style={{
                 backgroundColor: 'var(--bg-pill)',
                 borderColor: 'var(--border-hairline)',
@@ -187,15 +189,17 @@ export function Navbar({
 
             <button
               type="button"
-              onClick={() => onNavigate('chapter-sandbox')}
-              className="focus-ring h-10 px-4 rounded-full text-xs font-semibold tracking-tight text-white transition-transform duration-150 active:scale-95 cursor-pointer whitespace-nowrap"
+              onClick={onOpenWebPlayer}
+              aria-label="Open SONIQ Web Player Sandbox"
+              className="focus-ring h-11 px-4 sm:px-5 rounded-full text-xs font-semibold tracking-tight text-white inline-flex items-center gap-2 transition-transform duration-150 active:scale-95 cursor-pointer whitespace-nowrap"
               style={{
                 background:
                   'linear-gradient(135deg, var(--accent-emerald) 0%, var(--accent-emerald-deep) 100%)',
                 boxShadow: '0 6px 20px -4px var(--accent-emerald-glow)',
               }}
             >
-              Try Sandbox
+              <Disc3 className="size-3.5" aria-hidden="true" />
+              <span>Try Sandbox</span>
             </button>
           </div>
         </nav>

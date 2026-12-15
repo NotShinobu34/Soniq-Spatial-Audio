@@ -1,18 +1,21 @@
 import { useEffect, useMemo, useRef, type MutableRefObject } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
+import type { FrequencyBands } from '../../lib/audioEngine';
 
 interface FerrofluidCoreProps {
   themeMixTarget: number;
   isPlaying: boolean;
   bpm: number;
-  audioEnergyRef: MutableRefObject<number>;
+  spatialEnabled: boolean;
+  audioBandsRef: MutableRefObject<FrequencyBands>;
   scrollIntensityRef: MutableRefObject<number>;
   reducedMotion: boolean;
 }
 
 const VERTEX_SHADER = /* glsl */ `
   uniform float uTime;
+  uniform float uBass;
   uniform float uAudioEnergy;
   uniform float uScrollIntensity;
   uniform float uMotionScale;
@@ -21,8 +24,9 @@ const VERTEX_SHADER = /* glsl */ `
   varying vec3 vViewDir;
   varying float vDisplacement;
 
-  float acousticWave(vec3 p, float t, float energy, float scrollAmp) {
-    float amp = (0.045 + energy * 0.14 + scrollAmp * 0.085) * uMotionScale;
+  float acousticWave(vec3 p, float t, float bass, float energy, float scrollAmp) {
+    float kickPulse = pow(clamp(bass, 0.0, 1.0), 1.12);
+    float amp = (0.04 + kickPulse * 0.24 + energy * 0.065 + scrollAmp * 0.085) * uMotionScale;
     float w1 = sin(p.x * 3.8 + t * 2.1) * cos(p.y * 3.4 - t * 1.7);
     float w2 = sin(p.z * 4.6 + t * 2.6) * sin(p.x * 2.9 + p.y * 2.4 + t * 1.4);
     float w3 = cos(length(p.xy) * 5.5 - t * 3.2) * 0.55;
@@ -33,7 +37,7 @@ const VERTEX_SHADER = /* glsl */ `
     vec3 pos = position;
     vec3 nrm = normalize(normal);
 
-    float d = acousticWave(pos, uTime, uAudioEnergy, uScrollIntensity);
+    float d = acousticWave(pos, uTime, uBass, uAudioEnergy, uScrollIntensity);
     vec3 displaced = pos + nrm * d;
 
     // Finite-difference normal perturbation for crisp liquid-chrome reflections
@@ -41,8 +45,8 @@ const VERTEX_SHADER = /* glsl */ `
     vec3 tangent = normalize(cross(nrm, abs(nrm.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
     vec3 bitangent = normalize(cross(nrm, tangent));
 
-    float dT = acousticWave(pos + tangent * eps, uTime, uAudioEnergy, uScrollIntensity);
-    float dB = acousticWave(pos + bitangent * eps, uTime, uAudioEnergy, uScrollIntensity);
+    float dT = acousticWave(pos + tangent * eps, uTime, uBass, uAudioEnergy, uScrollIntensity);
+    float dB = acousticWave(pos + bitangent * eps, uTime, uBass, uAudioEnergy, uScrollIntensity);
 
     vec3 displacedT = (pos + tangent * eps) + nrm * dT;
     vec3 displacedB = (pos + bitangent * eps) + nrm * dB;
@@ -59,8 +63,9 @@ const VERTEX_SHADER = /* glsl */ `
 `;
 
 const FRAGMENT_SHADER = /* glsl */ `
-  uniform float uTime;
   uniform float uThemeMix;
+  uniform float uBass;
+  uniform float uTreble;
   uniform float uAudioEnergy;
   uniform float uSpatialActive;
 
@@ -95,13 +100,14 @@ const FRAGMENT_SHADER = /* glsl */ `
     vec3 emerald = vec3(0.063, 0.725, 0.506); // #10B981
     vec3 violet = vec3(0.545, 0.361, 0.965);  // #8B5CF6
 
-    float crestGlow = smoothstep(0.015, 0.09, vDisplacement) * (0.4 + uAudioEnergy * 0.9);
+    float trebleBoost = clamp(uTreble, 0.0, 1.0);
+    float crestGlow = smoothstep(0.015, 0.09, vDisplacement) * (0.4 + uBass * 0.75 + uAudioEnergy * 0.45);
     vec3 color = chromeBase;
     color += vec3(1.0) * keySpec * mix(0.9, 0.75, uThemeMix);
     color += vec3(0.75, 0.82, 0.9) * softSpec * mix(0.18, 0.25, uThemeMix);
-    color += emerald * (rimEmerald * (0.7 + uAudioEnergy * 0.8) + crestGlow * 0.65);
-    color += violet * (rimViolet * (0.55 + uSpatialActive * 0.35));
-    color += mix(emerald, violet, 0.35) * fresnel * (0.35 + uAudioEnergy * 0.4);
+    color += emerald * (rimEmerald * (0.65 + trebleBoost * 1.45 + uAudioEnergy * 0.35) + crestGlow * 0.65);
+    color += violet * (rimViolet * (0.5 + trebleBoost * 1.25 + uSpatialActive * 0.35));
+    color += mix(emerald, violet, 0.35) * fresnel * (0.32 + trebleBoost * 0.6 + uAudioEnergy * 0.25);
 
     gl_FragColor = vec4(color, 1.0);
   }
@@ -111,7 +117,8 @@ export function FerrofluidCore({
   themeMixTarget,
   isPlaying,
   bpm,
-  audioEnergyRef,
+  spatialEnabled,
+  audioBandsRef,
   scrollIntensityRef,
   reducedMotion,
 }: FerrofluidCoreProps) {
@@ -123,11 +130,13 @@ export function FerrofluidCore({
   const uniforms = useMemo(
     () => ({
       uTime: { value: 0 },
+      uBass: { value: 0 },
+      uTreble: { value: 0 },
       uAudioEnergy: { value: 0.1 },
       uScrollIntensity: { value: 0 },
       uThemeMix: { value: themeMixTarget },
       uMotionScale: { value: reducedMotion ? 0.15 : 1.0 },
-      uSpatialActive: { value: 1.0 },
+      uSpatialActive: { value: spatialEnabled ? 1.0 : 0.0 },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     []
@@ -144,15 +153,26 @@ export function FerrofluidCore({
     const mat = materialRef.current;
     if (!mat) return;
 
+    const bands = audioBandsRef.current;
     const speedBoost = isPlaying ? 1.0 + (bpm / 120) * 0.95 : 0.45;
     if (!reducedMotion) {
       mat.uniforms.uTime.value += dt * speedBoost;
     }
 
+    mat.uniforms.uBass.value = THREE.MathUtils.lerp(
+      mat.uniforms.uBass.value,
+      bands.bass,
+      0.28
+    );
+    mat.uniforms.uTreble.value = THREE.MathUtils.lerp(
+      mat.uniforms.uTreble.value,
+      bands.treble,
+      0.24
+    );
     mat.uniforms.uAudioEnergy.value = THREE.MathUtils.lerp(
       mat.uniforms.uAudioEnergy.value,
-      audioEnergyRef.current,
-      0.16
+      bands.energy,
+      0.18
     );
     mat.uniforms.uScrollIntensity.value = THREE.MathUtils.lerp(
       mat.uniforms.uScrollIntensity.value,
@@ -169,10 +189,22 @@ export function FerrofluidCore({
       reducedMotion ? 0.12 : 1.0,
       0.1
     );
+    mat.uniforms.uSpatialActive.value = THREE.MathUtils.lerp(
+      mat.uniforms.uSpatialActive.value,
+      spatialEnabled ? 1.0 : 0.0,
+      0.1
+    );
 
-    if (meshRef.current && !reducedMotion) {
-      meshRef.current.rotation.y += dt * (isPlaying ? 0.65 : 0.18);
-      meshRef.current.rotation.x += dt * (isPlaying ? 0.25 : 0.08);
+    if (meshRef.current) {
+      const kickScale = reducedMotion
+        ? 1.0
+        : 1.0 + mat.uniforms.uBass.value * 0.08;
+      meshRef.current.scale.setScalar(kickScale);
+
+      if (!reducedMotion) {
+        meshRef.current.rotation.y += dt * (isPlaying ? 0.65 : 0.18);
+        meshRef.current.rotation.x += dt * (isPlaying ? 0.25 : 0.08);
+      }
     }
   });
 

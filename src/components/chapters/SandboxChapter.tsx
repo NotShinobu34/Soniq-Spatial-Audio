@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { MOOD_PROMPTS } from '../../data/tracks';
-import { soundEngine } from '../../audio/soundEngine';
+import { audioEngine } from '../../lib/audioEngine';
 import type { MoodPromptId, Track, TrackId } from '../../types/soniq';
 import { MaskedReveal } from '../ui/MaskedReveal';
 import { SpotlightCard } from '../ui/SpotlightCard';
@@ -44,6 +44,14 @@ function formatTimecode(sec: number): string {
 }
 
 const BAR_COUNT = 28;
+const BAR_BIN_INDICES = Array.from({ length: BAR_COUNT }, (_, i) =>
+  i < 4
+    ? i
+    : Math.min(
+        64,
+        4 + Math.floor(Math.pow((i - 4) / (BAR_COUNT - 5), 1.35) * 60)
+      )
+);
 
 export function SandboxChapter({
   tracks,
@@ -71,25 +79,35 @@ export function SandboxChapter({
     [selectedMoodId]
   );
 
-  // 60fps real-time frequency visualizer loop reading directly from Web Audio AnalyserNode
+  // 60fps real-time frequency visualizer loop synced to the shared Uint8Array FFT bins
   useEffect(() => {
     let rafId = 0;
     const startMs = performance.now();
 
     const tick = (nowMs: number) => {
       const elapsed = (nowMs - startMs) / 1000;
-      soundEngine.sampleSpectrum(
-        spectrumBinsRef.current,
-        activeTrack.bpm,
-        isPlaying,
-        elapsed
-      );
+      const fftBins = audioEngine.getByteFrequencyData();
 
       for (let i = 0; i < BAR_COUNT; i++) {
         const el = barRefs.current[i];
         if (!el) continue;
-        const level = reducedMotion && !isPlaying ? 0.14 : spectrumBinsRef.current[i];
-        el.style.transform = `scaleY(${level.toFixed(3)})`;
+
+        const binIdx = BAR_BIN_INDICES[i];
+        const liveLevel = binIdx < fftBins.length ? fftBins[binIdx] / 255 : 0;
+
+        let target: number;
+        if (isPlaying || liveLevel > 0.02) {
+          target = Math.max(0.08, Math.min(1, liveLevel));
+        } else {
+          target = reducedMotion
+            ? 0.14
+            : 0.08 + 0.03 * Math.sin(elapsed * 1.4 + i * 0.45);
+        }
+
+        const prev = spectrumBinsRef.current[i];
+        const next = prev + (target - prev) * (target > prev ? 0.55 : 0.35);
+        spectrumBinsRef.current[i] = next;
+        el.style.transform = `scaleY(${next.toFixed(3)})`;
       }
 
       rafId = window.requestAnimationFrame(tick);
@@ -97,7 +115,7 @@ export function SandboxChapter({
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [activeTrack.bpm, isPlaying, reducedMotion]);
+  }, [isPlaying, reducedMotion]);
 
   const handleCustomPromptSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -131,7 +149,7 @@ export function SandboxChapter({
         <div className="text-center max-w-2xl mx-auto space-y-3">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full soniq-glass">
             <span
-              className={`size-2 rounded-full ${isPlaying ? 'animate-pulse' : ''}`}
+              className={`size-2 rounded-full ${isPlaying ? 'animate-pulse motion-reduce:animate-none' : ''}`}
               style={{ backgroundColor: 'var(--accent-emerald)' }}
             />
             <span
@@ -263,6 +281,8 @@ export function SandboxChapter({
                     Real-Time Spectral Energy
                   </span>
                   <span
+                    role="status"
+                    aria-live="polite"
                     className="font-mono-tabular text-[11px]"
                     style={{
                       color: isPlaying
@@ -313,7 +333,8 @@ export function SandboxChapter({
                     value={Math.floor(currentTimeSec)}
                     onChange={(e) => onScrub(Number(e.target.value))}
                     aria-label="Seek track timeline"
-                    className="focus-ring w-full h-2 rounded-full appearance-none cursor-pointer"
+                    aria-valuetext={`${formatTimecode(currentTimeSec)} of ${formatTimecode(activeTrack.durationSec)}`}
+                    className="focus-ring soniq-range w-full"
                     style={{
                       background: `linear-gradient(90deg, var(--accent-emerald) ${progressPct}%, var(--border-strong) ${progressPct}%)`,
                       accentColor: 'var(--accent-emerald)',
@@ -350,7 +371,7 @@ export function SandboxChapter({
                     type="button"
                     onClick={onTogglePlay}
                     aria-label={isPlaying ? 'Pause playback' : 'Start playback'}
-                    className="focus-ring h-12 px-6 rounded-full text-sm font-semibold text-white inline-flex items-center gap-2.5 transition-transform duration-150 active:scale-95 cursor-pointer"
+                    className="focus-ring h-12 min-w-[164px] px-6 rounded-full text-sm font-semibold text-white inline-flex items-center justify-center gap-2.5 transition-transform duration-150 active:scale-95 cursor-pointer"
                     style={{
                       background:
                         'linear-gradient(135deg, var(--accent-emerald) 0%, var(--accent-emerald-deep) 100%)',
@@ -434,7 +455,7 @@ export function SandboxChapter({
                         type="button"
                         onClick={() => onSelectMood(mood.id)}
                         aria-pressed={selected}
-                        className="focus-ring min-h-[38px] px-3 py-1.5 rounded-full text-xs font-medium border transition-all duration-200 cursor-pointer"
+                        className="focus-ring min-h-[44px] px-3.5 py-2 rounded-full text-xs font-medium border transition-all duration-200 cursor-pointer"
                         style={{
                           backgroundColor: selected
                             ? 'rgba(139, 92, 246, 0.16)'
@@ -464,7 +485,7 @@ export function SandboxChapter({
                     value={customPrompt}
                     onChange={(e) => setCustomPrompt(e.target.value)}
                     placeholder="Type mood: neon drive, rain, focus..."
-                    className="focus-ring flex-1 min-w-0 h-10 px-3.5 rounded-xl text-xs border bg-transparent"
+                    className="focus-ring flex-1 min-w-0 h-11 px-3.5 rounded-xl text-xs border bg-transparent"
                     style={{
                       borderColor: 'var(--border-hairline)',
                       backgroundColor: 'var(--bg-pill)',
@@ -473,7 +494,7 @@ export function SandboxChapter({
                   />
                   <button
                     type="submit"
-                    className="focus-ring h-10 px-3.5 rounded-xl text-xs font-medium border shrink-0 transition-colors cursor-pointer"
+                    className="focus-ring h-11 px-4 rounded-xl text-xs font-medium border shrink-0 transition-colors cursor-pointer"
                     style={{
                       borderColor: 'var(--border-strong)',
                       backgroundColor: 'var(--bg-pill)',

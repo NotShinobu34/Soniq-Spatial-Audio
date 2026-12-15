@@ -11,7 +11,7 @@ import { MaskedReveal } from '../ui/MaskedReveal';
 import { SpotlightCard } from '../ui/SpotlightCard';
 
 interface BentoChapterProps {
-  onLaunchSandbox: () => void;
+  onOpenWebPlayer: () => void;
   reducedMotion: boolean;
 }
 
@@ -23,7 +23,7 @@ const INITIAL_STEMS = [
 ];
 
 export function BentoChapter({
-  onLaunchSandbox,
+  onOpenWebPlayer,
   reducedMotion,
 }: BentoChapterProps) {
   const [stems, setStems] = useState(INITIAL_STEMS);
@@ -336,7 +336,7 @@ export function BentoChapter({
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                onClick={onLaunchSandbox}
+                onClick={onOpenWebPlayer}
                 className="focus-ring h-12 px-6 rounded-full text-sm font-semibold text-white inline-flex items-center gap-2 transition-transform duration-150 active:scale-95 cursor-pointer"
                 style={{
                   background:

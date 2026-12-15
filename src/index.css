@@ -15,10 +15,10 @@
   --bg-pill: rgba(255, 255, 255, 0.06);
   --bg-pill-hover: rgba(255, 255, 255, 0.11);
   --text-primary: #f4f4f6;
-  --text-secondary: #9ca3af;
-  --text-muted: #6b7280;
-  --border-hairline: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.18);
+  --text-secondary: #b4bcc8;
+  --text-muted: #94a3b8;
+  --border-hairline: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.22);
   --accent-emerald: #10b981;
   --accent-emerald-text: #34d399;
   --accent-emerald-deep: #059669;
@@ -41,10 +41,10 @@
   --bg-pill: rgba(15, 23, 42, 0.05);
   --bg-pill-hover: rgba(15, 23, 42, 0.09);
   --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --text-muted: #64748b;
-  --border-hairline: rgba(15, 23, 42, 0.08);
-  --border-strong: rgba(15, 23, 42, 0.18);
+  --text-secondary: #334155;
+  --text-muted: #475569;
+  --border-hairline: rgba(15, 23, 42, 0.1);
+  --border-strong: rgba(15, 23, 42, 0.22);
   --accent-emerald: #10b981;
   --accent-emerald-text: #047857;
   --accent-emerald-deep: #059669;
@@ -63,6 +63,7 @@ html {
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
+  scroll-padding-top: 5.5rem;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   transition: background-color 350ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -200,10 +201,68 @@ body {
   outline-offset: 2px;
 }
 
+/* Custom range scrubber & volume slider styling */
+.soniq-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  cursor: pointer;
+}
+
+.soniq-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid var(--accent-emerald);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  transition: transform 150ms ease;
+}
+
+.soniq-range:hover::-webkit-slider-thumb,
+.soniq-range:focus-visible::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+.soniq-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid var(--accent-emerald);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+/* Animated 3-bar equalizer for active track row */
+@keyframes eqPulse {
+  0%, 100% {
+    transform: scaleY(0.28);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.eq-bar-1 {
+  animation: eqPulse 0.72s ease-in-out infinite;
+}
+.eq-bar-2 {
+  animation: eqPulse 0.56s ease-in-out 0.18s infinite;
+}
+.eq-bar-3 {
+  animation: eqPulse 0.68s ease-in-out 0.34s infinite;
+}
+
 /* Reduced motion overrides */
 @media (prefers-reduced-motion: reduce) {
   .signal-beam-dot,
-  .fallback-vinyl-spin {
+  .fallback-vinyl-spin,
+  .eq-bar-1,
+  .eq-bar-2,
+  .eq-bar-3 {
     animation: none !important;
   }
 

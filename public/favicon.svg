@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="soniq-grad" x1="12" y1="12" x2="52" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" />
+      <stop offset="100%" stop-color="#8B5CF6" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="#070709" />
+  <rect x="1.5" y="1.5" width="61" height="61" rx="14.5" stroke="url(#soniq-grad)" stroke-opacity="0.4" stroke-width="1.5" />
+  <rect x="17" y="26" width="4.5" height="12" rx="2.25" fill="url(#soniq-grad)" />
+  <rect x="25" y="18" width="4.5" height="28" rx="2.25" fill="url(#soniq-grad)" />
+  <rect x="33" y="14" width="4.5" height="36" rx="2.25" fill="url(#soniq-grad)" />
+  <rect x="41" y="22" width="4.5" height="20" rx="2.25" fill="url(#soniq-grad)" />
+</svg>

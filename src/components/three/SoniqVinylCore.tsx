@@ -1,17 +1,28 @@
-import { useEffect, useMemo, useRef, type MutableRefObject } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  type ComponentRef,
+  type MutableRefObject,
+  type RefObject,
+} from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import { MeshTransmissionMaterial } from '@react-three/drei';
 import * as THREE from 'three';
+import { audioEngine, type FrequencyBands } from '../../lib/audioEngine';
 import { FerrofluidCore } from './FerrofluidCore';
-import type { ScrollState, ThemeMode } from '../../types/soniq';
+import type { AppMode, ScrollState, ThemeMode } from '../../types/soniq';
 
 interface SoniqVinylCoreProps {
   theme: ThemeMode;
+  appMode: AppMode;
+  stageMode: boolean;
   scrollStateRef: MutableRefObject<ScrollState>;
   isPlaying: boolean;
   bpm: number;
   spatialEnabled: boolean;
-  audioEnergyRef: MutableRefObject<number>;
+  emeraldLightRef: RefObject<THREE.PointLight | null>;
+  violetLightRef: RefObject<THREE.PointLight | null>;
   reducedMotion: boolean;
 }
 
@@ -51,16 +62,29 @@ function createVinylGrooveTexture(): THREE.CanvasTexture {
 
 export function SoniqVinylCore({
   theme,
+  appMode,
+  stageMode,
   scrollStateRef,
   isPlaying,
   bpm,
   spatialEnabled,
-  audioEnergyRef,
+  emeraldLightRef,
+  violetLightRef,
   reducedMotion,
 }: SoniqVinylCoreProps) {
   const rootGroupRef = useRef<THREE.Group>(null);
   const discSpinRef = useRef<THREE.Group>(null);
   const spatialRingRef = useRef<THREE.Mesh>(null);
+  const vinylMaterialRef =
+    useRef<ComponentRef<typeof MeshTransmissionMaterial>>(null);
+  const collarMaterialRef = useRef<THREE.MeshStandardMaterial>(null);
+
+  const audioBandsRef = useRef<FrequencyBands>({
+    bass: 0,
+    mid: 0,
+    treble: 0,
+    energy: 0,
+  });
   const scrollIntensityRef = useRef(0);
   const pointerRef = useRef({ x: 0, y: 0 });
   const lookAtTarget = useMemo(() => new THREE.Vector3(0, 0, 0), []);
@@ -69,7 +93,8 @@ export function SoniqVinylCore({
 
   const { size, camera } = useThree();
   const isCompact = size.width < 1024;
-  const themeMixTarget = theme === 'light' ? 1 : 0;
+  const isLight = theme === 'light';
+  const themeMixTarget = isLight ? 1 : 0;
 
   // Track pointer globally so canvas stays pointer-events-none
   useEffect(() => {
@@ -118,6 +143,26 @@ export function SoniqVinylCore({
     const group = rootGroupRef.current;
     if (!group) return;
 
+    // Zero-allocation read from native Web Audio AnalyserNode
+    const rawBands = audioEngine.getFrequencyBands();
+    const smoothed = audioBandsRef.current;
+    smoothed.bass = THREE.MathUtils.lerp(
+      smoothed.bass,
+      rawBands.bass,
+      rawBands.bass > smoothed.bass ? 0.34 : 0.14
+    );
+    smoothed.mid = THREE.MathUtils.lerp(
+      smoothed.mid,
+      rawBands.mid,
+      rawBands.mid > smoothed.mid ? 0.25 : 0.12
+    );
+    smoothed.treble = THREE.MathUtils.lerp(
+      smoothed.treble,
+      rawBands.treble,
+      rawBands.treble > smoothed.treble ? 0.32 : 0.14
+    );
+    smoothed.energy = THREE.MathUtils.lerp(smoothed.energy, rawBands.energy, 0.2);
+
     const p = THREE.MathUtils.clamp(scrollStateRef.current.progress, 0, 1);
 
     // Chapter choreography keyframes across normalized scroll [0 -> 1]
@@ -137,7 +182,39 @@ export function SoniqVinylCore({
 
     let scrollWaveBoost = 0.12;
 
-    if (p < 0.25) {
+    if (appMode === 'player') {
+      if (stageMode) {
+        // 3D Stage Mode: featured vinyl balanced beside synced lyrics
+        targetX = isCompact ? 0 : -1.25;
+        targetY = isCompact ? 0.72 : 0.12;
+        targetZ = isCompact ? -0.35 : 0.18;
+        targetScale = isCompact ? 0.68 : 1.05;
+
+        tiltX = 0.36;
+        tiltY = isCompact ? -0.12 : 0.24;
+        tiltZ = 0.08;
+
+        camX = 0;
+        camY = 0.05;
+        camZ = isCompact ? 6.4 : 5.45;
+        scrollWaveBoost = isPlaying ? 0.92 : 0.25;
+      } else {
+        // Ambient dimmed backdrop behind Spotify-style workspace
+        targetX = isCompact ? 0 : 0.35;
+        targetY = 0.04;
+        targetZ = -0.65;
+        targetScale = isCompact ? 0.74 : 1.0;
+
+        tiltX = 0.34;
+        tiltY = -0.18;
+        tiltZ = 0.06;
+
+        camX = 0;
+        camY = 0.04;
+        camZ = isCompact ? 6.6 : 5.8;
+        scrollWaveBoost = isPlaying ? 0.75 : 0.2;
+      }
+    } else if (p < 0.25) {
       // Transition Ch1 -> Ch2
       const t = THREE.MathUtils.smoothstep(p, 0.08, 0.25);
       targetX = THREE.MathUtils.lerp(isCompact ? 0 : 1.62, isCompact ? 0 : -1.58, t);
@@ -230,26 +307,68 @@ export function SoniqVinylCore({
     );
     camera.lookAt(lookAtTarget);
 
-    // Disc rotation accelerates dynamically when playing
+    // Map `mid` frequency band to vinyl spin velocity & subtle chromatic aberration shift
     if (discSpinRef.current && !reducedMotion) {
-      const spinVelocity = isPlaying ? 0.24 * (bpm / 60) * 1.45 : 0.22;
-      discSpinRef.current.rotation.z -= dt * spinVelocity;
+      const baseSpin = isPlaying ? 0.24 * (bpm / 60) * 1.45 : 0.22;
+      const midSpinBoost = isPlaying ? smoothed.mid * 1.55 : 0;
+      discSpinRef.current.rotation.z -= dt * (baseSpin + midSpinBoost);
     }
 
-    // Subtle spatial halo pulse
+    if (vinylMaterialRef.current) {
+      const targetAberration =
+        isPlaying && !reducedMotion ? 0.045 + smoothed.mid * 0.075 : 0.045;
+      const currentAberration = vinylMaterialRef.current.chromaticAberration ?? 0.045;
+      vinylMaterialRef.current.chromaticAberration = THREE.MathUtils.lerp(
+        currentAberration,
+        targetAberration,
+        0.2
+      );
+    }
+
+    // Map `treble` frequency band to emerald/violet rim-light intensity
+    if (collarMaterialRef.current) {
+      const targetCollarGlow = isPlaying
+        ? 0.7 + smoothed.treble * 1.65
+        : 0.45;
+      collarMaterialRef.current.emissiveIntensity = THREE.MathUtils.lerp(
+        collarMaterialRef.current.emissiveIntensity,
+        targetCollarGlow,
+        0.22
+      );
+    }
+
+    if (emeraldLightRef.current) {
+      const baseEmerald = isLight ? 14 : 22;
+      const targetEmerald = baseEmerald + smoothed.treble * (isLight ? 14 : 26);
+      emeraldLightRef.current.intensity = THREE.MathUtils.lerp(
+        emeraldLightRef.current.intensity,
+        targetEmerald,
+        0.22
+      );
+    }
+
+    if (violetLightRef.current) {
+      const baseViolet = isLight ? 10 : 18;
+      const targetViolet = baseViolet + smoothed.treble * (isLight ? 12 : 22);
+      violetLightRef.current.intensity = THREE.MathUtils.lerp(
+        violetLightRef.current.intensity,
+        targetViolet,
+        0.22
+      );
+    }
+
+    // Spatial halo pulse driven by bass + overall energy
     if (spatialRingRef.current) {
       const targetRingScale = spatialEnabled
-        ? 1.0 + (isPlaying ? audioEnergyRef.current * 0.08 : 0.02)
+        ? 1.0 + (isPlaying ? smoothed.bass * 0.065 + smoothed.energy * 0.04 : 0.02)
         : 0.92;
-      const rs = THREE.MathUtils.lerp(spatialRingRef.current.scale.x, targetRingScale, 0.12);
+      const rs = THREE.MathUtils.lerp(spatialRingRef.current.scale.x, targetRingScale, 0.16);
       spatialRingRef.current.scale.setScalar(rs);
       if (!reducedMotion && spatialEnabled) {
-        spatialRingRef.current.rotation.z += dt * 0.35;
+        spatialRingRef.current.rotation.z += dt * (0.35 + smoothed.mid * 0.45);
       }
     }
   });
-
-  const isLight = theme === 'light';
 
   return (
     <group ref={rootGroupRef}>
@@ -257,6 +376,7 @@ export function SoniqVinylCore({
       <group ref={discSpinRef}>
         <mesh geometry={vinylGeometry}>
           <MeshTransmissionMaterial
+            ref={vinylMaterialRef}
             backside={false}
             samples={6}
             resolution={512}
@@ -293,9 +413,10 @@ export function SoniqVinylCore({
         <mesh>
           <torusGeometry args={[0.93, 0.016, 16, 96]} />
           <meshStandardMaterial
+            ref={collarMaterialRef}
             color="#10b981"
             emissive="#10b981"
-            emissiveIntensity={isPlaying ? 1.15 : 0.45}
+            emissiveIntensity={0.45}
             metalness={0.85}
             roughness={0.15}
           />
@@ -337,7 +458,8 @@ export function SoniqVinylCore({
         themeMixTarget={themeMixTarget}
         isPlaying={isPlaying}
         bpm={bpm}
-        audioEnergyRef={audioEnergyRef}
+        spatialEnabled={spatialEnabled}
+        audioBandsRef={audioBandsRef}
         scrollIntensityRef={scrollIntensityRef}
         reducedMotion={reducedMotion}
       />

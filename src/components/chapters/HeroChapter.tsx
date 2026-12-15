@@ -4,13 +4,13 @@ import gsap from 'gsap';
 import { MaskedReveal } from '../ui/MaskedReveal';
 
 interface HeroChapterProps {
-  onLaunchPlayer: () => void;
+  onOpenWebPlayer: () => void;
   onExploreEngine: () => void;
   reducedMotion: boolean;
 }
 
 export function HeroChapter({
-  onLaunchPlayer,
+  onOpenWebPlayer,
   onExploreEngine,
   reducedMotion,
 }: HeroChapterProps) {
@@ -100,7 +100,7 @@ export function HeroChapter({
               <button
                 ref={magneticBtnRef}
                 type="button"
-                onClick={onLaunchPlayer}
+                onClick={onOpenWebPlayer}
                 className="focus-ring group inline-flex items-center justify-center gap-3 h-12 sm:h-13 px-6 sm:px-7 rounded-full text-sm font-semibold text-white will-change-transform transition-shadow duration-200 cursor-pointer"
                 style={{
                   background:
@@ -114,7 +114,7 @@ export function HeroChapter({
                     aria-hidden="true"
                   />
                 </span>
-                <span>Launch Live Player</span>
+                <span>Open Live Sandbox</span>
               </button>
 
               <button

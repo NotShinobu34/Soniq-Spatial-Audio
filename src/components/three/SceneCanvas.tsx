@@ -1,16 +1,24 @@
-import { Component, type MutableRefObject, type ReactNode, useMemo } from 'react';
+import {
+  Component,
+  type MutableRefObject,
+  type ReactNode,
+  useMemo,
+  useRef,
+} from 'react';
 import { Canvas } from '@react-three/fiber';
 import { Environment, Lightformer } from '@react-three/drei';
+import * as THREE from 'three';
 import { SoniqVinylCore } from './SoniqVinylCore';
-import type { ScrollState, ThemeMode } from '../../types/soniq';
+import type { AppMode, ScrollState, ThemeMode } from '../../types/soniq';
 
 interface SceneCanvasProps {
   theme: ThemeMode;
+  appMode: AppMode;
+  stageMode: boolean;
   scrollStateRef: MutableRefObject<ScrollState>;
   isPlaying: boolean;
   bpm: number;
   spatialEnabled: boolean;
-  audioEnergyRef: MutableRefObject<number>;
   reducedMotion: boolean;
   isVisible: boolean;
 }
@@ -28,12 +36,21 @@ function detectWebGL(): boolean {
   }
 }
 
-function WebGLFallback({ theme, isPlaying }: { theme: ThemeMode; isPlaying: boolean }) {
+function WebGLFallback({
+  theme,
+  isPlaying,
+  opacity,
+}: {
+  theme: ThemeMode;
+  isPlaying: boolean;
+  opacity: number;
+}) {
   const isLight = theme === 'light';
   return (
     <div
       aria-hidden="true"
-      className="fixed inset-0 z-0 pointer-events-none overflow-hidden flex items-center justify-center"
+      className="fixed inset-0 z-0 pointer-events-none overflow-hidden flex items-center justify-center transition-opacity duration-500"
+      style={{ opacity }}
     >
       <div
         className="absolute inset-0 transition-opacity duration-500"
@@ -45,7 +62,7 @@ function WebGLFallback({ theme, isPlaying }: { theme: ThemeMode; isPlaying: bool
       />
       <div
         className={`relative size-[380px] sm:size-[480px] rounded-full border border-emerald-500/20 flex items-center justify-center ${
-          isPlaying ? 'fallback-vinyl-spin' : ''
+          isPlaying ? 'fallback-vinyl-spin motion-reduce:animate-none' : ''
         }`}
         style={{
           background: isLight
@@ -53,7 +70,7 @@ function WebGLFallback({ theme, isPlaying }: { theme: ThemeMode; isPlaying: bool
             : 'conic-gradient(from 90deg, rgba(16,185,129,0.18), rgba(15,15,20,0.45), rgba(139,92,246,0.18), rgba(16,185,129,0.18))',
         }}
       >
-        <div className="size-40 rounded-full border border-emerald-400/35 bg-gradient-to-br from-emerald-500/25 via-transparent to-violet-500/25 backdrop-blur-2xl" />
+        <div className="size-40 rounded-full border border-emerald-400/35 bg-linear-to-br from-emerald-500/25 via-transparent to-violet-500/25 backdrop-blur-2xl" />
       </div>
     </div>
   );
@@ -83,25 +100,44 @@ class CanvasErrorBoundary extends Component<
 
 export function SceneCanvas({
   theme,
+  appMode,
+  stageMode,
   scrollStateRef,
   isPlaying,
   bpm,
   spatialEnabled,
-  audioEnergyRef,
   reducedMotion,
   isVisible,
 }: SceneCanvasProps) {
   const webglSupported = useMemo(() => detectWebGL(), []);
+  const emeraldLightRef = useRef<THREE.PointLight>(null);
+  const violetLightRef = useRef<THREE.PointLight>(null);
   const isLight = theme === 'light';
+  const backdropOpacity = appMode === 'showcase' ? 1 : stageMode ? 0.85 : 0.18;
 
   if (!webglSupported) {
-    return <WebGLFallback theme={theme} isPlaying={isPlaying} />;
+    return (
+      <WebGLFallback
+        theme={theme}
+        isPlaying={isPlaying}
+        opacity={backdropOpacity}
+      />
+    );
   }
 
   return (
-    <CanvasErrorBoundary fallback={<WebGLFallback theme={theme} isPlaying={isPlaying} />}>
+    <CanvasErrorBoundary
+      fallback={
+        <WebGLFallback
+          theme={theme}
+          isPlaying={isPlaying}
+          opacity={backdropOpacity}
+        />
+      }
+    >
       <div
-        className="fixed inset-0 z-0 pointer-events-none"
+        className="fixed inset-0 z-0 pointer-events-none transition-opacity duration-500"
+        style={{ opacity: backdropOpacity }}
         aria-hidden="true"
       >
         {/* Ambient Studio Atmospheric Backdrop Glow */}
@@ -139,12 +175,14 @@ export function SceneCanvas({
             color={isLight ? '#ffffff' : '#f1f5f9'}
           />
           <pointLight
+            ref={emeraldLightRef}
             position={[-4.5, 2.2, 2.5]}
             intensity={isLight ? 14 : 22}
             color="#10b981"
             distance={14}
           />
           <pointLight
+            ref={violetLightRef}
             position={[4.2, -2.5, 2.2]}
             intensity={isLight ? 10 : 18}
             color="#8b5cf6"
@@ -187,11 +225,14 @@ export function SceneCanvas({
 
           <SoniqVinylCore
             theme={theme}
+            appMode={appMode}
+            stageMode={stageMode}
             scrollStateRef={scrollStateRef}
             isPlaying={isPlaying}
             bpm={bpm}
             spatialEnabled={spatialEnabled}
-            audioEnergyRef={audioEnergyRef}
+            emeraldLightRef={emeraldLightRef}
+            violetLightRef={violetLightRef}
             reducedMotion={reducedMotion}
           />
         </Canvas>
