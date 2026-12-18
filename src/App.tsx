@@ -22,10 +22,11 @@ import {
   type DynamicAccent,
 } from './lib/colorExtractor';
 import {
+  fetchSyncedLyrics,
   buildLyricsCacheKey,
   clearLyricsCacheForTrack,
-  fetchSyncedLyrics,
 } from './lib/lyricsService';
+import { youtubePlayerBridge } from './lib/youtubePlayer';
 import {
   fetchCuratedPlaylistTracks,
   fetchTrendingTracks,
@@ -37,6 +38,7 @@ import { EngineChapter } from './components/chapters/EngineChapter';
 import { HeroChapter } from './components/chapters/HeroChapter';
 import { SandboxChapter } from './components/chapters/SandboxChapter';
 import { WebPlayerShell } from './components/player/WebPlayerShell';
+import { YouTubeMiniViewport } from './components/player/YouTubeMiniViewport';
 import { Navbar } from './components/ui/Navbar';
 import { PLAYLISTS, TRACKS } from './data/tracks';
 import { useDocumentVisible } from './hooks/useDocumentVisible';
@@ -467,8 +469,15 @@ export default function App() {
     [activeTrackId, tracksById]
   );
 
+  const isPlayableTrack = (t: Track | undefined): boolean =>
+    Boolean(
+      t &&
+        !t.isDemo &&
+        (Boolean(t.audioUrl) || (t.provider === 'ytmusic' && Boolean(t.videoId)))
+    );
+
   const playableTracks = useMemo(
-    () => catalogTracks.filter((t) => Boolean(t.audioUrl) && !t.isDemo),
+    () => catalogTracks.filter((t) => isPlayableTrack(t)),
     [catalogTracks]
   );
 
@@ -887,10 +896,9 @@ export default function App() {
   const getNextTrackInQueue = useCallback(
     (dir: 1 | -1): Track | null => {
       if (!activeTrack) return null;
-      const streamableQueue = queueIds.filter((id) => {
-        const t = tracksById.get(id);
-        return Boolean(t?.audioUrl && !t.isDemo);
-      });
+      const streamableQueue = queueIds.filter((id) =>
+        isPlayableTrack(tracksById.get(id))
+      );
       if (streamableQueue.length === 0) return null;
 
       if (shuffle && streamableQueue.length > 1) {
@@ -916,13 +924,23 @@ export default function App() {
   // Explicit A. loadTrack(track) command: only for new tracks or fresh stream resolution
   const loadTrack = useCallback(
     (track: Track, startAtSec = 0, autoPlay = true) => {
-      audioEngine.prepareOnUserGesture();
       setRecoveryResumeSec(null);
       playbackTimeRef.current = startAtSec;
       bufferedPctRef.current = 0;
       setSeekVersion((v) => v + 1);
       setActiveTrackId(track.id);
       savePlaybackRecovery(track, startAtSec);
+
+      if (track.provider === 'ytmusic') {
+        playRequestIdRef.current += 1;
+        audioEngine.pause();
+        youtubePlayerBridge.setVolume(isMuted ? 0 : volume);
+        void youtubePlayerBridge.loadTrack(track, startAtSec, autoPlay);
+        return;
+      }
+
+      youtubePlayerBridge.stop();
+      audioEngine.prepareOnUserGesture();
 
       if (track.source === 'local' || track.provider === 'local') {
         audioEngine.loadTrack(track, startAtSec, autoPlay);
@@ -965,12 +983,13 @@ export default function App() {
         }
       );
     },
-    [showNotice]
+    [isMuted, showNotice, volume]
   );
 
-  // Subscribe to native media event state machine
+  // Subscribe to native media + YouTube player event state machines
   useEffect(() => {
     audioEngine.setOnStateChange((snapshot) => {
+      if (activeTrack?.provider === 'ytmusic') return;
       bufferedPctRef.current = snapshot.bufferedPct;
       if (!audioEngine.isLoadedForTrack(activeTrackId ?? '') && !snapshot.trackId) {
         if (snapshot.state === 'idle' && recoveryResumeSec !== null) {
@@ -978,6 +997,25 @@ export default function App() {
         }
       }
       setPlaybackState(snapshot.state);
+    });
+
+    youtubePlayerBridge.setOnStateChange((snapshot) => {
+      if (activeTrack?.provider !== 'ytmusic') return;
+      bufferedPctRef.current = snapshot.bufferedPct;
+      if (snapshot.durationSec > 0 && snapshot.trackId) {
+        const rounded = Math.max(1, Math.round(snapshot.durationSec));
+        setCatalogTracks((prev) =>
+          prev.map((t) =>
+            t.id === snapshot.trackId && t.durationSec !== rounded
+              ? { ...t, durationSec: rounded }
+              : t
+          )
+        );
+      }
+      setPlaybackState(snapshot.state);
+      if (snapshot.state === 'error' && snapshot.errorMessage) {
+        showNotice(snapshot.errorMessage);
+      }
     });
 
     audioEngine.setOnDurationChange((realDurationSec, reportedTrackId) => {
@@ -1027,8 +1065,9 @@ export default function App() {
       audioEngine.setOnDurationChange(null);
       audioEngine.setOnPreviewFallback(null);
       audioEngine.setOnPlaybackError(null);
+      youtubePlayerBridge.setOnStateChange(null);
     };
-  }, [activeTrack?.id, activeTrackId, recoveryResumeSec, showNotice]);
+  }, [activeTrack?.id, activeTrack?.provider, activeTrackId, recoveryResumeSec, showNotice]);
 
   // Handle track end
   const advanceTrackOnEnd = useCallback(() => {
@@ -1037,7 +1076,11 @@ export default function App() {
       return;
     }
     if (repeat === 'one') {
-      audioEngine.replayCurrentTrack();
+      if (activeTrack.provider === 'ytmusic') {
+        youtubePlayerBridge.replayCurrentTrack();
+      } else {
+        audioEngine.replayCurrentTrack();
+      }
       playbackTimeRef.current = 0;
       setSeekVersion((v) => v + 1);
       return;
@@ -1052,7 +1095,11 @@ export default function App() {
 
   useEffect(() => {
     audioEngine.setOnEnded(advanceTrackOnEnd);
-    return () => audioEngine.setOnEnded(null);
+    youtubePlayerBridge.setOnEnded(advanceTrackOnEnd);
+    return () => {
+      audioEngine.setOnEnded(null);
+      youtubePlayerBridge.setOnEnded(null);
+    };
   }, [advanceTrackOnEnd]);
 
   // 60fps requestAnimationFrame playhead tracking + Automix 3s crossfade
@@ -1112,10 +1159,18 @@ export default function App() {
 
     let rafId = 0;
     const tick = () => {
-      const mediaTime = audioEngine.getPlaybackTimeSec();
-      if (mediaTime !== null) {
-        playbackTimeRef.current = mediaTime;
-        if (maybeTriggerAutomix(mediaTime)) return;
+      if (activeTrack.provider === 'ytmusic') {
+        const ytTime = youtubePlayerBridge.getPlaybackTimeSec();
+        if (ytTime !== null) {
+          playbackTimeRef.current = ytTime;
+          bufferedPctRef.current = youtubePlayerBridge.getBufferedPct();
+        }
+      } else {
+        const mediaTime = audioEngine.getPlaybackTimeSec();
+        if (mediaTime !== null) {
+          playbackTimeRef.current = mediaTime;
+          if (maybeTriggerAutomix(mediaTime)) return;
+        }
       }
       rafId = window.requestAnimationFrame(tick);
     };
@@ -1133,6 +1188,15 @@ export default function App() {
   // Explicit B/C pause() and resume() — NEVER calls loadTrack when resuming loaded audio
   const pauseTrack = useCallback(() => {
     playRequestIdRef.current += 1;
+    if (activeTrack?.provider === 'ytmusic') {
+      const exactTime =
+        youtubePlayerBridge.getPlaybackTimeSec() ?? playbackTimeRef.current;
+      playbackTimeRef.current = exactTime;
+      youtubePlayerBridge.pause();
+      savePlaybackRecovery(activeTrack, exactTime);
+      setSeekVersion((v) => v + 1);
+      return;
+    }
     const exactTime = audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
     playbackTimeRef.current = exactTime;
     audioEngine.pause();
@@ -1142,8 +1206,18 @@ export default function App() {
 
   const resumeTrack = useCallback(() => {
     if (!activeTrack) return;
-    audioEngine.prepareOnUserGesture();
     setRecoveryResumeSec(null);
+
+    if (activeTrack.provider === 'ytmusic') {
+      if (youtubePlayerBridge.isLoadedForTrack(activeTrack.id)) {
+        youtubePlayerBridge.resume(activeTrack.id);
+        return;
+      }
+      loadTrack(activeTrack, playbackTimeRef.current, true);
+      return;
+    }
+
+    audioEngine.prepareOnUserGesture();
 
     // Same element + same source loaded -> resume from exact paused timestamp
     if (audioEngine.isLoadedForTrack(activeTrack.id)) {
@@ -1171,6 +1245,12 @@ export default function App() {
     }
 
     if (playbackState === 'ended') {
+      if (activeTrack.provider === 'ytmusic') {
+        if (!youtubePlayerBridge.replayCurrentTrack()) {
+          loadTrack(activeTrack, 0, true);
+        }
+        return;
+      }
       audioEngine.prepareOnUserGesture();
       if (!audioEngine.replayCurrentTrack()) {
         loadTrack(activeTrack, 0, true);
@@ -1197,9 +1277,15 @@ export default function App() {
 
   const handleReplayTrack = useCallback(() => {
     if (!activeTrack) return;
-    audioEngine.prepareOnUserGesture();
     playbackTimeRef.current = 0;
     setSeekVersion((v) => v + 1);
+    if (activeTrack.provider === 'ytmusic') {
+      if (!youtubePlayerBridge.replayCurrentTrack()) {
+        loadTrack(activeTrack, 0, true);
+      }
+      return;
+    }
+    audioEngine.prepareOnUserGesture();
     if (!audioEngine.replayCurrentTrack()) {
       loadTrack(activeTrack, 0, true);
     }
@@ -1214,12 +1300,16 @@ export default function App() {
       }
       if (chosen.isDemo && !chosen.audioUrl) {
         showNotice(
-          `"${chosen.title}" is an offline demo entry. Pick a live Audius stream or import your own audio file.`
+          `"${chosen.title}" is an offline demo entry. Pick a live catalog track or import your own audio file.`
         );
         return;
       }
+      const isAlreadyLoaded =
+        chosen.provider === 'ytmusic'
+          ? youtubePlayerBridge.isLoadedForTrack(id)
+          : audioEngine.isLoadedForTrack(id);
       // Same track already loaded -> toggle pause/resume cleanly instead of restarting at 0:00
-      if (activeTrackId === id && audioEngine.isLoadedForTrack(id) && autoplay) {
+      if (activeTrackId === id && isAlreadyLoaded && autoplay) {
         if (isPlaying) pauseTrack();
         else resumeTrack();
         return;
@@ -1280,14 +1370,16 @@ export default function App() {
     setIsMuted((prev) => {
       const next = !prev;
       audioEngine.setMuted(next);
+      youtubePlayerBridge.setVolume(next ? 0 : volume);
       return next;
     });
-  }, []);
+  }, [volume]);
 
   const handleChangeVolume = useCallback(
     (nextVol: number) => {
       const clamped = Math.max(0, Math.min(1, nextVol));
       setVolume(clamped);
+      youtubePlayerBridge.setVolume(clamped);
       if (clamped > 0 && isMuted) {
         setIsMuted(false);
         audioEngine.setMuted(false);
@@ -1303,11 +1395,21 @@ export default function App() {
   const handleScrub = useCallback(
     (nextSec: number) => {
       if (!activeTrack) return;
-      const clamped = Math.max(0, Math.min(nextSec, activeTrack.durationSec));
+      const dur =
+        activeTrack.provider === 'ytmusic'
+          ? Math.max(youtubePlayerBridge.getDurationSec(), activeTrack.durationSec, 1)
+          : Math.max(activeTrack.durationSec, 1);
+      const clamped = Math.max(0, Math.min(nextSec, dur));
       playbackTimeRef.current = clamped;
       setRecoveryResumeSec(null);
 
-      if (audioEngine.isLoadedForTrack(activeTrack.id)) {
+      if (activeTrack.provider === 'ytmusic') {
+        if (youtubePlayerBridge.isLoadedForTrack(activeTrack.id)) {
+          youtubePlayerBridge.seek(clamped);
+        } else {
+          loadTrack(activeTrack, clamped, false);
+        }
+      } else if (audioEngine.isLoadedForTrack(activeTrack.id)) {
         audioEngine.seek(clamped);
       } else {
         // Restoring seek before user pressed Play -> load source at clamped position (stay paused)
@@ -1351,7 +1453,9 @@ export default function App() {
         if (!activeTrack) return;
         e.preventDefault();
         const liveSec =
-          audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+          (activeTrack.provider === 'ytmusic'
+            ? youtubePlayerBridge.getPlaybackTimeSec()
+            : audioEngine.getPlaybackTimeSec()) ?? playbackTimeRef.current;
         const delta = e.key === 'ArrowRight' ? 5 : -5;
         handleScrub(liveSec + delta);
       }
@@ -1684,6 +1788,11 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
+      {/* Persistent Visible Official YouTube IFrame Viewport (never unmounts mid-track) */}
+      <YouTubeMiniViewport
+        activeTrack={activeTrack}
+        visible={appMode === 'player' || activeTrack?.provider === 'ytmusic'}
+      />
     </div>
   );
 }

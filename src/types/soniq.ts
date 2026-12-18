@@ -32,8 +32,28 @@ export type PlaybackState =
 export type AudioQualityKind =
   | 'lossless-local'
   | 'mp3-stream'
+  | 'yt-embed'
   | 'aac-preview'
   | 'unknown';
+
+export type TrackVersionKind =
+  | 'original'
+  | 'remix'
+  | 'cover'
+  | 'live'
+  | 'lyric-video';
+
+export type SearchResultTypeFilter =
+  | 'all'
+  | 'song'
+  | 'video'
+  | 'album'
+  | 'artist'
+  | 'playlist';
+
+export type SearchProviderScope = 'all' | 'ytmusic' | 'audius' | 'library';
+
+export type CatalogProviderId = 'ytmusic' | 'audius' | 'local' | 'itunes' | 'demo';
 
 export type LyricsStatus =
   | 'idle'
@@ -58,8 +78,13 @@ export type LyricsSource =
 
 export interface Track {
   id: TrackId;
-  provider?: 'audius' | 'local' | 'itunes' | 'demo';
+  provider?: CatalogProviderId;
   providerTrackId?: string;
+  videoId?: string;
+  artistId?: string;
+  albumId?: string;
+  versionKind?: TrackVersionKind;
+  isOfficialMusic?: boolean;
   title: string;
   artist: string;
   album: string;
@@ -79,13 +104,108 @@ export interface Track {
   artworkUrl?: string;
   previewUrl?: string;
   permalinkUrl?: string;
-  source?: 'itunes' | 'audius' | 'saavn' | 'local' | 'studio';
+  source?: 'ytmusic' | 'itunes' | 'audius' | 'saavn' | 'local' | 'studio';
   lyricsSource?: LyricsSource;
   lyricsStatus?: LyricsStatus;
   keySignature: string;
   audioUrl?: string;
   moodAffinity: Record<MoodPromptId, number>;
   lyrics: LyricLine[];
+}
+
+export interface CatalogArtist {
+  id: string;
+  kind: 'artist';
+  provider: 'ytmusic' | 'audius';
+  browseId: string;
+  name: string;
+  subtitle: string;
+  artworkUrl?: string;
+  permalinkUrl?: string;
+}
+
+export interface CatalogAlbum {
+  id: string;
+  kind: 'album';
+  provider: 'ytmusic';
+  browseId: string;
+  title: string;
+  artist: string;
+  year?: string;
+  subtitle: string;
+  artworkUrl?: string;
+  permalinkUrl?: string;
+}
+
+export interface CatalogPlaylist {
+  id: string;
+  kind: 'playlist';
+  provider: 'ytmusic';
+  browseId: string;
+  title: string;
+  author: string;
+  trackCountText?: string;
+  subtitle: string;
+  artworkUrl?: string;
+  permalinkUrl?: string;
+}
+
+export type CatalogEntityItem = CatalogArtist | CatalogAlbum | CatalogPlaylist;
+
+export interface AutocompleteEntitySuggestion {
+  id: string;
+  kind: 'song' | 'video' | 'artist' | 'album' | 'playlist';
+  provider: 'ytmusic';
+  title: string;
+  subtitle: string;
+  artworkUrl?: string;
+  videoId?: string;
+  browseId?: string;
+  track?: Track;
+}
+
+export interface SearchSuggestionsResponse {
+  query: string;
+  queries: string[];
+  entities: AutocompleteEntitySuggestion[];
+  provider: 'ytmusic' | 'audius' | 'fallback';
+  cached?: boolean;
+  error?: string | null;
+}
+
+export interface SearchCatalogResponse {
+  query: string;
+  type: SearchResultTypeFilter;
+  songs: Track[];
+  videos: Track[];
+  artists: CatalogArtist[];
+  albums: CatalogAlbum[];
+  playlists: CatalogPlaylist[];
+  topResult: {
+    kind: 'track' | 'artist' | 'album' | 'playlist';
+    track?: Track;
+    entity?: CatalogEntityItem;
+  } | null;
+  hasMore: boolean;
+  nextCursor: string | null;
+  providerStatus: {
+    ytmusic: 'ok' | 'error' | 'timeout' | 'skipped';
+    audius: 'ok' | 'error' | 'skipped';
+    ytmusicError?: string | null;
+    audiusError?: string | null;
+  };
+  cached?: boolean;
+}
+
+export interface CatalogEntityDetailsResponse {
+  kind: 'artist' | 'album' | 'playlist';
+  id: string;
+  title: string;
+  subtitle: string;
+  artworkUrl?: string;
+  tracks: Track[];
+  albums?: CatalogAlbum[];
+  error?: string | null;
 }
 
 export interface PlaybackRecoveryRecord {
