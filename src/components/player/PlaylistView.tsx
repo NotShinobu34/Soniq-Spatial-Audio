@@ -116,9 +116,12 @@ export function PlaylistView({
         return resolved;
       }
 
-      // Built-in playlists: preserve user-added tracks + backfill playable official streams
-      const userAddedPlayable = resolved.filter((t) => Boolean(t.audioUrl));
-      if (userAddedPlayable.length > 0 || trendingTracks.length === 0) {
+      // Built-in playlists: preserve playable/user-added tracks & backfill with trending streams
+      const playableResolved = resolved.filter((t) => Boolean(t.audioUrl));
+      if (playableResolved.length > 0) {
+        return playableResolved;
+      }
+      if (trendingTracks.length === 0) {
         return resolved;
       }
 

@@ -310,7 +310,7 @@ export const GENRE_TILES: GenreTile[] = [
   {
     id: 'spatial',
     label: 'Spatial Ambient',
-    query: 'Spatial Ambient',
+    query: 'Ambient',
     subtitle: '360° HRTF · Zero-G Stage',
     gradient: 'linear-gradient(135deg, #0e7490 0%, #06b6d4 100%)',
   },
@@ -324,14 +324,14 @@ export const GENRE_TILES: GenreTile[] = [
   {
     id: 'techno',
     label: 'Deep Techno',
-    query: 'Deep Techno',
+    query: 'Techno',
     subtitle: '128 BPM · Subterranean',
     gradient: 'linear-gradient(135deg, #831843 0%, #db2777 100%)',
   },
   {
     id: 'classical',
     label: 'Minimal Classical',
-    query: 'Minimal Classical',
+    query: 'Classical',
     subtitle: '24-Bit / 192 kHz Master',
     gradient: 'linear-gradient(135deg, #1e3a8a 0%, #3b82f6 100%)',
   },

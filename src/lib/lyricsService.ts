@@ -174,6 +174,52 @@ function extractClashgramLyrics(
   return { lines: [], isSynced: false };
 }
 
+function normalizeMatch(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isMatchingLrcRecord(
+  record: LrcLibRecord,
+  cleanTitle: string,
+  cleanArtist: string,
+  durationSec: number
+): boolean {
+  const rTitle = normalizeMatch(sanitizeTrackTitle(record.trackName ?? ''));
+  const tTitle = normalizeMatch(cleanTitle);
+  const rArtist = normalizeMatch(record.artistName ?? '');
+  const tArtist = normalizeMatch(cleanArtist);
+
+  if (!rTitle || !tTitle) return false;
+  const titleMatches =
+    rTitle === tTitle || rTitle.includes(tTitle) || tTitle.includes(rTitle);
+  if (!titleMatches) return false;
+
+  if (tArtist && rArtist) {
+    const artistTokens = tArtist.split(' ').filter((w) => w.length > 2);
+    const artistMatches =
+      rArtist === tArtist ||
+      rArtist.includes(tArtist) ||
+      tArtist.includes(rArtist) ||
+      artistTokens.some((token) => rArtist.includes(token));
+    if (!artistMatches) return false;
+  }
+
+  if (
+    durationSec > 45 &&
+    typeof record.duration === 'number' &&
+    record.duration > 15 &&
+    Math.abs(record.duration - durationSec) > 35
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 /**
  * 3-step real lyrics pipeline:
  * 1. Exact LRCLIB `/api/get`
@@ -253,7 +299,7 @@ export async function fetchSyncedLyrics(
       // Proceed to Step 3 on Clashgram failure
     }
 
-    // Step 3: Fuzzy Search Fallback via LRCLIB /api/search
+    // Step 3: Fuzzy Search Fallback via LRCLIB /api/search (strict artist/title verified)
     const searchUrl = `${LRCLIB_API_BASE}/search?q=${encodeURIComponent(
       `${cleanTitle} ${cleanArtist}`
     )}`;
@@ -261,7 +307,12 @@ export async function fetchSyncedLyrics(
     if (searchRes.ok) {
       const records = (await searchRes.json()) as LrcLibRecord[];
       if (Array.isArray(records) && records.length > 0) {
-        const syncedCandidate = records.find((r) => Boolean(r.syncedLyrics));
+        const verifiedRecords = records.filter((r) =>
+          isMatchingLrcRecord(r, cleanTitle, cleanArtist, durationSec)
+        );
+        const syncedCandidate = verifiedRecords.find((r) =>
+          Boolean(r.syncedLyrics)
+        );
         if (syncedCandidate?.syncedLyrics) {
           const lines = parseLrcTimestamps(syncedCandidate.syncedLyrics);
           if (lines.length > 0) {
@@ -275,7 +326,9 @@ export async function fetchSyncedLyrics(
         }
 
         if (!plainBackup) {
-          const plainCandidate = records.find((r) => Boolean(r.plainLyrics));
+          const plainCandidate = verifiedRecords.find((r) =>
+            Boolean(r.plainLyrics)
+          );
           if (plainCandidate?.plainLyrics) {
             const lines = mapPlainLyricsToTimed(
               plainCandidate.plainLyrics,

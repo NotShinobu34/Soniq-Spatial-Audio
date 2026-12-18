@@ -34,11 +34,11 @@ interface SearchViewProps {
 
 const GENRE_FILTER_CHIPS = [
   'All',
-  'Pop',
   'Electronic',
-  'Hip-Hop/Rap',
-  'Alternative',
+  'Pop',
+  'Hip-Hop',
   'R&B/Soul',
+  'Ambient',
   'Rock',
 ] as const;
 
@@ -97,7 +97,7 @@ export function SearchView({
     return () => window.clearTimeout(id);
   }, [query]);
 
-  // Query Apple iTunes Official Catalog (`limit=8`) for instant autocomplete & results
+  // Query full-length Audius Open Audio catalog (`limit=16`) for instant search & results
   useEffect(() => {
     const q = debouncedQuery.trim();
     if (!q) {
@@ -109,7 +109,7 @@ export function SearchView({
     const controller = new AbortController();
     setIsSearching(true);
 
-    searchOfficialSongs(q, 8, controller.signal)
+    searchOfficialSongs(q, 16, controller.signal)
       .then((results) => {
         if (controller.signal.aborted) return;
         setOfficialResults(results);
@@ -152,6 +152,8 @@ export function SearchView({
     const q = debouncedQuery.trim().toLowerCase();
 
     const localMatches = tracks.filter((t) => {
+      if (!t.audioUrl) return false;
+      if (t.source === 'itunes' && t.durationSec <= 35) return false;
       if (
         selectedGenre !== 'All' &&
         !t.genre.toLowerCase().includes(selectedGenre.toLowerCase())
@@ -219,7 +221,7 @@ export function SearchView({
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h1 className="font-display font-bold tracking-tight text-2xl sm:text-3xl">
-            Search Official Catalog
+            Search Full-Length Catalog
           </h1>
           {isSearching && (
             <span
@@ -254,7 +256,7 @@ export function SearchView({
               setQuery(val);
               setDropdownOpen(val.trim().length >= 2);
             }}
-            placeholder='Try "heat wa", "Glass Animals", "Blinding Lights"...'
+            placeholder='Search full tracks: "Heat Waves", "Synthwave", "Lofi"...'
             aria-expanded={showDropdown}
             aria-controls="search-autocomplete-listbox"
             className="focus-ring w-full h-12 pl-11 pr-11 rounded-2xl border text-sm"
@@ -565,7 +567,7 @@ export function SearchView({
           >
             {debouncedQuery.trim() || selectedGenre !== 'All'
               ? `Results (${filteredTracks.length})`
-              : 'Official Featured Catalog'}
+              : 'Full-Length Open Audio Catalog'}
           </h2>
         </div>
 

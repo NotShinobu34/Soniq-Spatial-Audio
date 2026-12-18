@@ -777,7 +777,7 @@ export default function App() {
       playRequestIdRef.current += 1;
       const reqId = playRequestIdRef.current;
 
-      void resolveOfficialAudioStream(track, 2500).then(
+      void resolveOfficialAudioStream(track).then(
         ({ streamUrl, isFullStream, durationSec, bitrate }) => {
           if (playRequestIdRef.current !== reqId) return;
           if (!streamUrl) {
@@ -844,10 +844,10 @@ export default function App() {
 
   // Sync HTMLAudioElement metadata duration, ended, and stream errors
   useEffect(() => {
-    audioEngine.setOnDurationChange((realDurationSec) => {
-      if (!activeTrack) return;
+    audioEngine.setOnDurationChange((realDurationSec, reportedTrackId) => {
+      const targetId = reportedTrackId ?? activeTrack?.id;
+      if (!targetId) return;
       const rounded = Math.max(1, Math.round(realDurationSec));
-      const targetId = activeTrack.id;
       setCatalogTracks((prev) =>
         prev.map((t) =>
           t.id === targetId ? { ...t, durationSec: rounded } : t
@@ -916,7 +916,7 @@ export default function App() {
         const upcoming = getNextTrackInQueue(1);
         if (upcoming && upcoming.id !== activeTrack.id) {
           preloadedForTrackRef.current = activeTrack.id;
-          void resolveOfficialAudioStream(upcoming, 2500).then(({ streamUrl }) => {
+          void resolveOfficialAudioStream(upcoming).then(({ streamUrl }) => {
             if (!streamUrl) return;
             const resolvedUpcoming: Track = { ...upcoming, audioUrl: streamUrl };
             setCatalogTracks((prev) =>
@@ -987,11 +987,17 @@ export default function App() {
       playRequestIdRef.current += 1;
       playbackTimeRef.current =
         audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
-      audioEngine.stop();
+      audioEngine.pause();
       setIsPlaying(false);
       setSeekVersion((v) => v + 1);
     } else {
-      startTrackWithStreamResolution(activeTrack);
+      audioEngine.prepareOnUserGesture();
+      const resumed = audioEngine.resume(activeTrack);
+      if (resumed) {
+        setIsPlaying(true);
+      } else {
+        startTrackWithStreamResolution(activeTrack);
+      }
     }
   }, [
     activeTrack,
@@ -1230,7 +1236,10 @@ export default function App() {
       const builtIn = PLAYLISTS.find((pl) => pl.id === playlistId);
       if (!builtIn) return;
       setPlaylistTrackOverrides((prev) => {
-        const currentIds = prev[playlistId] ?? builtIn.trackIds;
+        const currentIds =
+          prev[playlistId] ??
+          curatedTrackIdsByPlaylist[playlistId] ??
+          builtIn.trackIds;
         const exists = currentIds.includes(track.id);
         const nextIds = exists
           ? currentIds.filter((id) => id !== track.id)
@@ -1243,7 +1252,7 @@ export default function App() {
         return { ...prev, [playlistId]: nextIds };
       });
     },
-    [customPlaylists, registerTracks, showNotice]
+    [curatedTrackIdsByPlaylist, customPlaylists, registerTracks, showNotice]
   );
 
   const handleDeletePlaylist = useCallback(

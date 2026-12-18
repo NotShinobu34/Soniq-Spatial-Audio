@@ -99,7 +99,9 @@ export class SpatialAudioEngine {
   private isMuted = false;
   private volume = 0.28;
   private onEndedCb: (() => void) | null = null;
-  private onDurationCb: ((durationSec: number) => void) | null = null;
+  private onDurationCb:
+    | ((durationSec: number, trackId?: string) => void)
+    | null = null;
   private onPlaybackErrorCb: ((track: Track | null) => void) | null = null;
   private onPreviewFallbackCb: ((track: Track | null) => void) | null = null;
 
@@ -283,7 +285,7 @@ export class SpatialAudioEngine {
           audio.duration > 1 &&
           this.onDurationCb
         ) {
-          this.onDurationCb(audio.duration);
+          this.onDurationCb(audio.duration, deck.track?.id);
         }
       });
 
@@ -499,6 +501,47 @@ export class SpatialAudioEngine {
     }
   }
 
+  public pause(): void {
+    this.isPlaying = false;
+    const deck = this.getActiveDeck();
+    if (deck.audioEl) {
+      deck.audioEl.pause();
+    }
+    this.stopDeck(this.getStandbyDeck());
+    this.clearOrbitRaf();
+
+    if (this.panner && this.ctx) {
+      this.panner.pan.setTargetAtTime(0, this.ctx.currentTime, 0.15);
+    }
+  }
+
+  public resume(track: Track): boolean {
+    const deck = this.getActiveDeck();
+    if (
+      deck.audioEl &&
+      deck.currentMediaUrl &&
+      deck.track?.id === track.id
+    ) {
+      const ctx = this.ensureContext();
+      if (!ctx) return false;
+      this.isPlaying = true;
+      const playPromise = deck.audioEl.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        const sessionId = deck.sessionId;
+        playPromise.catch((err: unknown) => {
+          if (deck.sessionId !== sessionId || !this.isPlaying) return;
+          const name = err instanceof Error ? err.name : '';
+          if (name === 'AbortError') return;
+          this.stop();
+          this.onPlaybackErrorCb?.(track);
+        });
+      }
+      this.startSpatialOrbit();
+      return true;
+    }
+    return this.start(track);
+  }
+
   public stop(): void {
     this.isPlaying = false;
     this.stopDeck(this.deckA);
@@ -627,7 +670,9 @@ export class SpatialAudioEngine {
     this.onEndedCb = cb;
   }
 
-  public setOnDurationChange(cb: ((durationSec: number) => void) | null): void {
+  public setOnDurationChange(
+    cb: ((durationSec: number, trackId?: string) => void) | null
+  ): void {
     this.onDurationCb = cb;
   }
 

@@ -57,7 +57,7 @@ export function TrackArtwork({
       ) : (
         <div
           aria-hidden="true"
-          className={`w-[68%] h-[68%] rounded-full border border-white/25 bg-black/20 flex items-center justify-center backdrop-blur-[2px] ${
+          className={`w-[68%] h-[68%] rounded-full border border-white/25 bg-black/25 flex items-center justify-center ${
             isActive && isPlaying
               ? 'fallback-vinyl-spin motion-reduce:animate-none'
               : ''
