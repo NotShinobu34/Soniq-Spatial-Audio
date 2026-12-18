@@ -39,6 +39,48 @@ const KEY_SIGNATURES = [
   'Ab Major',
 ];
 
+export interface ProviderCapabilities {
+  provider: 'audius';
+  supportsSearch: boolean;
+  supportsTrending: boolean;
+  supportsRangeRequests: boolean;
+  deliveredFormat: string;
+  isLossless: boolean;
+  coverageNote: string;
+}
+
+export interface SearchTracksOptions {
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+export interface StreamResolutionResult {
+  streamUrl: string;
+  isFullStream: boolean;
+  durationSec?: number;
+  bitrate?: string;
+  codecLabel?: string;
+  supportsRanges: boolean;
+}
+
+export interface MusicProviderAdapter {
+  searchTracks(
+    query: string,
+    options?: SearchTracksOptions
+  ): Promise<{ tracks: Track[]; error: string | null }>;
+  getTrending(
+    limit?: number,
+    signal?: AbortSignal
+  ): Promise<{ tracks: Track[]; error: string | null }>;
+  getTrack(providerTrackId: string, signal?: AbortSignal): Promise<Track | null>;
+  resolveStream(
+    track: Track,
+    signal?: AbortSignal
+  ): Promise<StreamResolutionResult>;
+  getArtwork(track: Track): string | undefined;
+  getProviderCapabilities(): ProviderCapabilities;
+}
+
 interface AudiusArtwork {
   '150x150'?: string;
   '480x480'?: string;
@@ -50,10 +92,12 @@ interface AudiusTrackItem {
   title?: string;
   genre?: string;
   mood?: string;
+  tags?: string;
+  permalink?: string;
   duration?: number;
   bpm?: number;
   play_count?: number;
-  favorite_count?: number;
+  is_streamable?: boolean;
   artwork?: AudiusArtwork;
   user?: {
     name?: string;
@@ -61,8 +105,12 @@ interface AudiusTrackItem {
   };
 }
 
-interface AudiusResponse {
+interface AudiusListResponse {
   data?: AudiusTrackItem[];
+}
+
+interface AudiusSingleResponse {
+  data?: AudiusTrackItem;
 }
 
 const COVER_PALETTES = [
@@ -158,54 +206,91 @@ function inferMoodAffinity(genre: string): Record<MoodPromptId, number> {
   };
 }
 
-function normalizeText(value: string): string {
+/**
+ * Unicode-safe normalization (NFKC) preserving Tamil, Hindi, Japanese, and Latin scripts.
+ */
+export function normalizeSearchText(value: string): string {
   return value
+    .normalize('NFKC')
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/[^\p{L}\p{N}\p{M}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function scoreAudiusSearchItem(item: AudiusTrackItem, rawQuery: string): number {
-  const q = normalizeText(rawQuery);
-  const title = normalizeText(item.title ?? '');
-  const artist = normalizeText(item.user?.name || item.user?.handle || '');
-  const genre = normalizeText(item.genre ?? '');
-  const combined = `${title} ${artist} ${genre}`;
+export function buildAudiusStreamUrl(trackId: string): string {
+  return `${AUDIUS_API_BASE}/tracks/${encodeURIComponent(
+    trackId
+  )}/stream?app_name=${AUDIUS_APP_NAME}`;
+}
+
+/**
+ * Strict search relevance hierarchy:
+ * 1. Exact title match
+ * 2. Title prefix / phrase match
+ * 3. High title token overlap
+ * 4. Artist match
+ * 5. Album / genre / tag metadata match
+ * 6. Popularity only as tie-breaker (max 12 pts)
+ */
+export function scoreSearchTrack(track: Track, rawQuery: string, tags = ''): number {
+  const q = normalizeSearchText(rawQuery);
+  if (!q) return 0;
+
+  const title = normalizeSearchText(track.title);
+  const artist = normalizeSearchText(track.artist);
+  const meta = normalizeSearchText(`${track.album} ${track.genre} ${tags}`);
+  const qTokens = q.split(' ').filter(Boolean);
 
   let score = 0;
-  if (q) {
-    if (title === q) score += 180;
-    else if (title.startsWith(q)) score += 120;
-    else if (title.includes(q)) score += 80;
 
-    if (artist === q) score += 90;
-    else if (artist.startsWith(q)) score += 60;
-    else if (artist.includes(q)) score += 35;
-
-    const words = q.split(' ').filter(Boolean);
-    let matched = 0;
-    for (const w of words) {
-      if (combined.includes(w)) matched += 1;
-    }
-    if (words.length > 0 && matched === words.length) {
-      score += 45;
-    }
+  // 1. Exact normalized title match
+  if (title === q) {
+    score += 1000;
+  } else if (title.startsWith(q)) {
+    // 2. Strong title prefix match
+    score += 650;
+  } else if (title.includes(` ${q}`) || title.includes(q)) {
+    // Phrase containment inside title
+    score += 420;
   }
 
-  const plays = typeof item.play_count === 'number' ? item.play_count : 0;
-  if (plays > 0) {
-    score += Math.min(35, Math.log10(plays + 1) * 6);
+  // 3. Token overlap inside title
+  if (qTokens.length > 0) {
+    let titleMatched = 0;
+    for (const token of qTokens) {
+      if (title.includes(token)) titleMatched += 1;
+    }
+    const overlapRatio = titleMatched / qTokens.length;
+    score += Math.round(overlapRatio * 260);
   }
+
+  // 4. Exact or strong artist match
+  if (artist === q) {
+    score += 220;
+  } else if (artist.startsWith(q) || artist.includes(q)) {
+    score += 130;
+  } else if (qTokens.length > 0) {
+    const artistMatched = qTokens.filter((t) => artist.includes(t)).length;
+    score += Math.round((artistMatched / qTokens.length) * 90);
+  }
+
+  // 5. Album / genre / tag metadata match
+  if (qTokens.length > 0) {
+    const metaMatched = qTokens.filter((t) => meta.includes(t)).length;
+    score += Math.round((metaMatched / qTokens.length) * 60);
+  }
+
   return score;
 }
 
-function mapAudiusItem(item: AudiusTrackItem): Track | null {
+function mapAudiusItem(item: AudiusTrackItem): { track: Track; tags: string; plays: number } | null {
   if (!item.id || !item.title) return null;
+  if (item.is_streamable === false) return null;
+
   const durationSec =
     typeof item.duration === 'number' ? Math.round(item.duration) : 0;
-  // Require real full-length tracks (no 30s snippets)
-  if (durationSec < 45) return null;
+  if (durationSec < 15) return null;
 
   const title = item.title.trim();
   const artist = (
@@ -224,38 +309,54 @@ function mapAudiusItem(item: AudiusTrackItem): Track | null {
       ? Math.round(item.bpm)
       : estimateBpm(genre, `${item.id}${title}`);
 
-  return {
+  const track: Track = {
     id: `audius-${item.id}`,
+    provider: 'audius',
+    providerTrackId: item.id,
     title,
     artist,
     album: item.mood ? `${item.mood} Sessions` : `${genre} Open Audio`,
     genre,
     moodLabel: item.mood
-      ? `${item.mood} · Full Track`
-      : `${genre} · Full Track`,
+      ? `${item.mood} · Open Audio`
+      : `${genre} · Open Audio`,
     bpm,
     durationSec,
-    bitrate: 'OPEN AUDIO · FULL MP3',
-    spatialProfile: 'HRTF 360° Spatial Bus',
+    bitrate: 'MP3 STREAM',
+    qualityKind: 'mp3-stream',
+    codecLabel: 'MP3 (Audius Open Audio)',
+    isPreview: false,
+    isDemo: false,
+    spatialProfile: 'Stereo / Optional Spatial',
     accentHex: palette.accentHex,
     secondaryHex: palette.secondaryHex,
     coverGradient: palette.gradient,
     artworkUrl,
+    permalinkUrl: item.permalink
+      ? `https://audius.co${item.permalink}`
+      : undefined,
     source: 'audius',
     keySignature: pickKeySignature(item.id),
-    audioUrl: `${AUDIUS_API_BASE}/tracks/${encodeURIComponent(
-      item.id
-    )}/stream?app_name=${AUDIUS_APP_NAME}`,
+    audioUrl: buildAudiusStreamUrl(item.id),
     moodAffinity: inferMoodAffinity(genre),
     lyrics: [],
   };
+
+  return {
+    track,
+    tags: item.tags ?? '',
+    plays: typeof item.play_count === 'number' ? item.play_count : 0,
+  };
 }
 
-async function queryAudiusSearch(
+async function fetchAudiusSearchRaw(
   query: string,
   limit = 20,
   signal?: AbortSignal
-): Promise<Track[]> {
+): Promise<{
+  entries: { track: Track; tags: string; plays: number }[];
+  error: string | null;
+}> {
   try {
     const res = await fetch(
       `${AUDIUS_API_BASE}/tracks/search?query=${encodeURIComponent(
@@ -263,71 +364,223 @@ async function queryAudiusSearch(
       )}&app_name=${AUDIUS_APP_NAME}&limit=${limit}`,
       { signal }
     );
-    if (!res.ok) return [];
-    const json = (await res.json()) as AudiusResponse;
+    if (res.status === 429) {
+      return {
+        entries: [],
+        error: 'Audius search rate limit reached. Please retry in a moment.',
+      };
+    }
+    if (!res.ok) {
+      return {
+        entries: [],
+        error: `Audius catalog returned HTTP ${res.status}.`,
+      };
+    }
+    const json = (await res.json()) as AudiusListResponse;
     const raw = Array.isArray(json.data) ? json.data : [];
-    const ranked = [...raw].sort(
-      (a, b) => scoreAudiusSearchItem(b, query) - scoreAudiusSearchItem(a, query)
-    );
-    return ranked.map(mapAudiusItem).filter((t): t is Track => Boolean(t));
+    const entries = raw
+      .map(mapAudiusItem)
+      .filter((x): x is { track: Track; tags: string; plays: number } =>
+        Boolean(x)
+      );
+    return { entries, error: null };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    return [];
+    return {
+      entries: [],
+      error: 'Unable to reach the Audius music catalog (network error).',
+    };
   }
 }
 
-/**
- * Searches full-length CORS-enabled tracks on Audius Open Audio so every
- * search result streams in full length from 0:00 with zero 30s cutoffs or 429 blocks.
- */
-export async function searchOfficialSongs(
+export const audiusProviderAdapter: MusicProviderAdapter = {
+  async searchTracks(
+    query: string,
+    options?: SearchTracksOptions
+  ): Promise<{ tracks: Track[]; error: string | null }> {
+    const trimmed = query.trim();
+    const limit = options?.limit ?? 18;
+    const signal = options?.signal;
+    if (!trimmed) return { tracks: [], error: null };
+
+    // Always search the user's exact full query first
+    const primary = await fetchAudiusSearchRaw(
+      trimmed,
+      Math.max(limit + 6, 22),
+      signal
+    );
+
+    const pool = [...primary.entries];
+    let error = primary.error;
+
+    // Additive expansion for multi-word queries (e.g. "Monica Tamil") without replacing original query
+    const words = normalizeSearchText(trimmed).split(' ').filter(Boolean);
+    if (!error && pool.length < 4 && words.length >= 2) {
+      const leadTerm = words[0];
+      if (leadTerm.length >= 3) {
+        const additive = await fetchAudiusSearchRaw(leadTerm, 10, signal);
+        if (!additive.error) {
+          pool.push(...additive.entries);
+        }
+      }
+    }
+
+    const deduped = new Map<
+      string,
+      { track: Track; score: number; plays: number }
+    >();
+    for (const entry of pool) {
+      const score = scoreSearchTrack(entry.track, trimmed, entry.tags);
+      // Reject zero-overlap noise when additive fallback contributed unrelated items
+      if (score <= 0) continue;
+      const existing = deduped.get(entry.track.id);
+      if (!existing || score > existing.score) {
+        deduped.set(entry.track.id, {
+          track: entry.track,
+          score,
+          plays: entry.plays,
+        });
+      }
+    }
+
+    const ranked = Array.from(deduped.values())
+      .sort((a, b) => {
+        const totalA = a.score + Math.min(12, Math.log10(a.plays + 1) * 2);
+        const totalB = b.score + Math.min(12, Math.log10(b.plays + 1) * 2);
+        return totalB - totalA;
+      })
+      .slice(0, limit)
+      .map((item) => item.track);
+
+    return { tracks: ranked, error: ranked.length > 0 ? null : error };
+  },
+
+  async getTrending(
+    limit = 20,
+    signal?: AbortSignal
+  ): Promise<{ tracks: Track[]; error: string | null }> {
+    try {
+      const res = await fetch(
+        `${AUDIUS_API_BASE}/tracks/trending?app_name=${AUDIUS_APP_NAME}&limit=${limit}`,
+        { signal }
+      );
+      if (!res.ok) {
+        return { tracks: [], error: `Catalog unavailable (HTTP ${res.status}).` };
+      }
+      const json = (await res.json()) as AudiusListResponse;
+      const raw = Array.isArray(json.data) ? json.data : [];
+      const tracks = raw
+        .map(mapAudiusItem)
+        .filter((x): x is { track: Track; tags: string; plays: number } =>
+          Boolean(x)
+        )
+        .map((x) => x.track);
+      return { tracks, error: null };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      return { tracks: [], error: 'Unable to load trending tracks offline.' };
+    }
+  },
+
+  async getTrack(providerTrackId: string, signal?: AbortSignal): Promise<Track | null> {
+    try {
+      const res = await fetch(
+        `${AUDIUS_API_BASE}/tracks/${encodeURIComponent(
+          providerTrackId
+        )}?app_name=${AUDIUS_APP_NAME}`,
+        { signal }
+      );
+      if (!res.ok) return null;
+      const json = (await res.json()) as AudiusSingleResponse;
+      if (!json.data) return null;
+      return mapAudiusItem(json.data)?.track ?? null;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      return null;
+    }
+  },
+
+  async resolveStream(track: Track): Promise<StreamResolutionResult> {
+    if (track.source === 'local' || track.provider === 'local') {
+      return {
+        streamUrl: track.audioUrl ?? '',
+        isFullStream: true,
+        durationSec: track.durationSec,
+        bitrate: track.bitrate,
+        codecLabel: track.codecLabel,
+        supportsRanges: true,
+      };
+    }
+
+    const audiusId =
+      track.provider === 'audius' && track.providerTrackId
+        ? track.providerTrackId
+        : track.id.startsWith('audius-')
+        ? track.id.slice('audius-'.length)
+        : null;
+
+    if (audiusId) {
+      const freshUrl = buildAudiusStreamUrl(audiusId);
+      return {
+        streamUrl: freshUrl,
+        isFullStream: true,
+        durationSec: track.durationSec,
+        bitrate: 'MP3 STREAM',
+        codecLabel: 'MP3 (Audius Open Audio)',
+        supportsRanges: true,
+      };
+    }
+
+    if (track.audioUrl) {
+      return {
+        streamUrl: track.audioUrl,
+        isFullStream: !track.isPreview && track.durationSec > 35,
+        durationSec: track.durationSec,
+        bitrate: track.bitrate,
+        codecLabel: track.codecLabel,
+        supportsRanges: true,
+      };
+    }
+
+    return {
+      streamUrl: '',
+      isFullStream: false,
+      supportsRanges: false,
+    };
+  },
+
+  getArtwork(track: Track): string | undefined {
+    return track.artworkUrl;
+  },
+
+  getProviderCapabilities(): ProviderCapabilities {
+    return {
+      provider: 'audius',
+      supportsSearch: true,
+      supportsTrending: true,
+      supportsRangeRequests: true,
+      deliveredFormat: 'MP3 (variable/320kbps open stream)',
+      isLossless: false,
+      coverageNote:
+        'Audius is an open artist catalog; major-label commercial recordings may not appear here unless imported locally.',
+    };
+  },
+};
+
+export async function searchCatalogWithStatus(
   query: string,
-  limit = 16,
+  limit = 18,
   signal?: AbortSignal
-): Promise<Track[]> {
-  const trimmed = query.trim();
-  if (!trimmed) return [];
-
-  const results = await queryAudiusSearch(
-    trimmed,
-    Math.max(limit + 6, 20),
-    signal
-  );
-
-  const seen = new Set<string>();
-  const deduped: Track[] = [];
-  for (const track of results) {
-    const key = `${normalizeText(track.title)}::${normalizeText(track.artist)}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    deduped.push(track);
-    if (deduped.length >= limit) break;
-  }
-
-  return deduped;
+): Promise<{ tracks: Track[]; error: string | null }> {
+  return audiusProviderAdapter.searchTracks(query, { limit, signal });
 }
 
-/**
- * Fetches real full-length trending tracks from Audius Open Audio
- * so Home immediately plays full 3-6 min songs.
- */
 export async function fetchTrendingTracks(
   limit = 20,
   signal?: AbortSignal
 ): Promise<Track[]> {
-  try {
-    const res = await fetch(
-      `${AUDIUS_API_BASE}/tracks/trending?app_name=${AUDIUS_APP_NAME}&limit=${limit}`,
-      { signal }
-    );
-    if (!res.ok) return [];
-    const json = (await res.json()) as AudiusResponse;
-    const items = Array.isArray(json.data) ? json.data : [];
-    return items.map(mapAudiusItem).filter((t): t is Track => Boolean(t));
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    return [];
-  }
+  const res = await audiusProviderAdapter.getTrending(limit, signal);
+  return res.tracks;
 }
 
 const CURATED_PLAYLIST_QUERIES: Record<string, string> = {
@@ -343,34 +596,69 @@ export async function fetchCuratedPlaylistTracks(
 ): Promise<Track[]> {
   const query = CURATED_PLAYLIST_QUERIES[playlistId];
   if (!query) return [];
-  const tracks = await queryAudiusSearch(query, 8, signal);
+  const { tracks } = await audiusProviderAdapter.searchTracks(query, {
+    limit: 8,
+    signal,
+  });
   return tracks.slice(0, 6);
 }
 
-/**
- * Resolves a track's full-length stream URL directly without third-party rate-limited scrapers.
- */
 export async function resolveOfficialAudioStream(
   track: Track
-): Promise<{
-  streamUrl: string;
-  isFullStream: boolean;
-  durationSec?: number;
-  bitrate?: string;
-}> {
-  if (track.audioUrl) {
-    return {
-      streamUrl: track.audioUrl,
-      isFullStream: track.durationSec > 35 || track.source !== 'itunes',
-      durationSec: track.durationSec,
-      bitrate: track.bitrate,
-    };
+): Promise<StreamResolutionResult> {
+  return audiusProviderAdapter.resolveStream(track);
+}
+
+const EXT_TO_MIME: Record<string, string> = {
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  flac: 'audio/flac',
+  ogg: 'audio/ogg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+};
+
+let probeAudioEl: HTMLAudioElement | null = null;
+function canBrowserDecodeAudio(mime: string, ext: string): boolean {
+  if (typeof document === 'undefined') return true;
+  if (!probeAudioEl) {
+    probeAudioEl = document.createElement('audio');
+  }
+  const candidateMime = mime || EXT_TO_MIME[ext.toLowerCase()] || '';
+  if (!candidateMime) return false;
+  const support = probeAudioEl.canPlayType(candidateMime);
+  return support === 'probably' || support === 'maybe';
+}
+
+export interface LocalImportResult {
+  tracks: Track[];
+  unsupportedFiles: string[];
+}
+
+export function importLocalAudioFiles(files: FileList | File[]): LocalImportResult {
+  const fileArray = Array.from(files);
+  const tracks: Track[] = [];
+  const unsupportedFiles: string[] = [];
+
+  for (const file of fileArray) {
+    const extMatch = file.name.match(/\.([^.]+)$/);
+    const ext = extMatch ? extMatch[1].toUpperCase() : 'AUDIO';
+    const isAudioExt = /\.(mp3|wav|flac|ogg|m4a|aac)$/i.test(file.name);
+
+    if (!file.type.startsWith('audio/') && !isAudioExt) {
+      unsupportedFiles.push(file.name);
+      continue;
+    }
+
+    if (!canBrowserDecodeAudio(file.type, ext)) {
+      unsupportedFiles.push(`${file.name} (${ext} unsupported in this browser)`);
+      continue;
+    }
+
+    tracks.push(createTrackFromLocalFile(file));
   }
 
-  return {
-    streamUrl: track.previewUrl ?? '',
-    isFullStream: false,
-  };
+  return { tracks, unsupportedFiles };
 }
 
 export function createTrackFromLocalFile(file: File): Track {
@@ -379,7 +667,7 @@ export function createTrackFromLocalFile(file: File): Track {
   const extMatch = file.name.match(/\.([^.]+)$/);
   const ext = extMatch ? extMatch[1].toUpperCase() : 'AUDIO';
 
-  let artist = 'Local Studio File';
+  let artist = 'Local File';
   let title = baseName;
   const separatorIdx = baseName.indexOf(' - ');
   if (separatorIdx > 0) {
@@ -387,6 +675,7 @@ export function createTrackFromLocalFile(file: File): Track {
     title = baseName.slice(separatorIdx + 3).trim() || title;
   }
 
+  const isVerifiedLossless = ext === 'FLAC' || ext === 'WAV';
   const palette = COVER_PALETTES[hashIndex(file.name, COVER_PALETTES.length)];
   const uniqueId = `local-${Date.now()}-${Math.random()
     .toString(36)
@@ -394,20 +683,26 @@ export function createTrackFromLocalFile(file: File): Track {
 
   return {
     id: uniqueId,
+    provider: 'local',
+    providerTrackId: uniqueId,
     title,
     artist,
     album: 'Local Device Library',
-    genre: ext === 'FLAC' || ext === 'WAV' ? 'Lossless Import' : 'Local MP3',
-    moodLabel: `Local ${ext} Master`,
-    bpm: estimateBpm(ext === 'FLAC' ? 'ambient' : 'pop', file.name),
+    genre: isVerifiedLossless ? 'Local Lossless' : `Local ${ext}`,
+    moodLabel: isVerifiedLossless ? `${ext} · Verified Local` : `${ext} · Local Audio`,
+    bpm: estimateBpm(isVerifiedLossless ? 'ambient' : 'pop', file.name),
     durationSec: 200,
-    bitrate: ext === 'FLAC' ? '24-BIT / LOCAL FLAC' : `LOCAL ${ext} STREAM`,
-    spatialProfile: 'HRTF 360° Spatial Bus',
+    bitrate: isVerifiedLossless ? `LOSSLESS · ${ext}` : `LOCAL · ${ext}`,
+    qualityKind: isVerifiedLossless ? 'lossless-local' : 'mp3-stream',
+    codecLabel: `${ext} (Local Device File)`,
+    isPreview: false,
+    isDemo: false,
+    spatialProfile: 'Stereo / Local File',
     accentHex: palette.accentHex,
     secondaryHex: palette.secondaryHex,
     coverGradient: palette.gradient,
     source: 'local',
-    keySignature: 'Native PCM',
+    keySignature: 'Local PCM',
     audioUrl: objectUrl,
     moodAffinity: {
       'deep-focus': 90,

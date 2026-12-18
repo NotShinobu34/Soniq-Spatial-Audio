@@ -13,6 +13,7 @@ interface StageModeOverlayProps {
   theme: ThemeMode;
   reducedMotion: boolean;
   onSeek: (sec: number) => void;
+  onRetryLyrics?: () => void;
   onExitStageMode: () => void;
   onToggleTheme: () => void;
 }
@@ -27,6 +28,7 @@ export function StageModeOverlay({
   theme,
   reducedMotion,
   onSeek,
+  onRetryLyrics,
   onExitStageMode,
   onToggleTheme,
 }: StageModeOverlayProps) {
@@ -145,6 +147,7 @@ export function StageModeOverlay({
               trackId={track.id}
               lyrics={track.lyrics}
               lyricsSource={track.lyricsSource}
+              lyricsStatus={track.lyricsStatus}
               playbackTimeRef={playbackTimeRef}
               seekVersion={seekVersion}
               isPlaying={isPlaying}
@@ -154,6 +157,7 @@ export function StageModeOverlay({
               lyricsLoading={lyricsLoading}
               reducedMotion={reducedMotion}
               onSeek={onSeek}
+              onRetryLyrics={onRetryLyrics}
               compact
             />
           ) : (

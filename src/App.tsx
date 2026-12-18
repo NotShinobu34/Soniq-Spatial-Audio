@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import Lenis from 'lenis';
@@ -13,11 +21,15 @@ import {
   interpolateDynamicAccentCss,
   type DynamicAccent,
 } from './lib/colorExtractor';
-import { fetchSyncedLyrics } from './lib/lyricsService';
 import {
-  createTrackFromLocalFile,
+  buildLyricsCacheKey,
+  clearLyricsCacheForTrack,
+  fetchSyncedLyrics,
+} from './lib/lyricsService';
+import {
   fetchCuratedPlaylistTracks,
   fetchTrendingTracks,
+  importLocalAudioFiles,
   resolveOfficialAudioStream,
 } from './lib/musicService';
 import { BentoChapter } from './components/chapters/BentoChapter';
@@ -25,7 +37,6 @@ import { EngineChapter } from './components/chapters/EngineChapter';
 import { HeroChapter } from './components/chapters/HeroChapter';
 import { SandboxChapter } from './components/chapters/SandboxChapter';
 import { WebPlayerShell } from './components/player/WebPlayerShell';
-import { SceneCanvas } from './components/three/SceneCanvas';
 import { Navbar } from './components/ui/Navbar';
 import { PLAYLISTS, TRACKS } from './data/tracks';
 import { useDocumentVisible } from './hooks/useDocumentVisible';
@@ -33,6 +44,8 @@ import { useReducedMotion } from './hooks/useReducedMotion';
 import type {
   AppMode,
   MoodPromptId,
+  PlaybackRecoveryRecord,
+  PlaybackState,
   Playlist,
   PlaylistId,
   RepeatMode,
@@ -42,6 +55,12 @@ import type {
   TrackId,
 } from './types/soniq';
 
+const LazySceneCanvas = lazy(() =>
+  import('./components/three/SceneCanvas').then((m) => ({
+    default: m.SceneCanvas,
+  }))
+);
+
 gsap.registerPlugin(ScrollTrigger);
 
 const LIKED_STORAGE_KEY = 'soniq-liked-tracks';
@@ -49,6 +68,7 @@ const PLAYER_STATE_STORAGE_KEY = 'soniq-player-state';
 const CUSTOM_PLAYLISTS_STORAGE_KEY = 'soniq-custom-playlists';
 const PLAYLIST_TRACKS_STORAGE_KEY = 'soniq-playlist-tracks';
 const SAVED_TRACKS_STORAGE_KEY = 'soniq-saved-tracks';
+const RECOVERY_STORAGE_KEY = 'soniq-playback-recovery';
 const STUDIO_TRACK_IDS = new Set<TrackId>(TRACKS.map((t) => t.id));
 const DEFAULT_QUEUE_IDS: TrackId[] = TRACKS.map((t) => t.id);
 
@@ -74,6 +94,49 @@ const CUSTOM_PLAYLIST_PALETTES = [
     coverGradient: 'linear-gradient(135deg, #78350f 0%, #f59e0b 52%, #10b981 100%)',
   },
 ];
+
+interface PersistedPlayerState {
+  activePlaylistId?: PlaylistId;
+  queueIds?: TrackId[];
+  shuffle?: boolean;
+  repeat?: RepeatMode;
+  automixEnabled?: boolean;
+  volume?: number;
+  spatialEnabled?: boolean;
+  eq?: Partial<EqSettings>;
+}
+
+function readPersistedLikedIds(): Set<TrackId> {
+  if (typeof window === 'undefined') return new Set<TrackId>();
+  try {
+    const raw = window.localStorage.getItem(LIKED_STORAGE_KEY);
+    if (!raw) return new Set<TrackId>();
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return new Set<TrackId>(
+        parsed.filter(
+          (id): id is TrackId =>
+            typeof id === 'string' && !id.startsWith('local-')
+        )
+      );
+    }
+  } catch {
+    // Ignore storage read failure
+  }
+  return new Set<TrackId>();
+}
+
+function readPersistedPlayerState(): PersistedPlayerState {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(PLAYER_STATE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as PersistedPlayerState;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 function readPersistedCustomPlaylists(): Playlist[] {
   if (typeof window === 'undefined') return [];
@@ -146,47 +209,54 @@ function readPersistedSavedTracks(): Track[] {
   }
 }
 
-interface PersistedPlayerState {
-  activePlaylistId?: PlaylistId;
-  queueIds?: TrackId[];
-  shuffle?: boolean;
-  repeat?: RepeatMode;
-  automixEnabled?: boolean;
-  volume?: number;
-  spatialEnabled?: boolean;
-  eq?: Partial<EqSettings>;
-}
-
-function readPersistedLikedIds(): Set<TrackId> {
-  if (typeof window === 'undefined') {
-    return new Set<TrackId>();
-  }
+function readPlaybackRecovery(): PlaybackRecoveryRecord | null {
+  if (typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(LIKED_STORAGE_KEY);
-    if (!raw) return new Set<TrackId>();
-    const parsed = JSON.parse(raw) as unknown;
-    if (Array.isArray(parsed)) {
-      const valid = parsed.filter(
-        (id): id is TrackId =>
-          typeof id === 'string' && !id.startsWith('local-')
-      );
-      return new Set<TrackId>(valid);
+    const raw = window.localStorage.getItem(RECOVERY_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PlaybackRecoveryRecord;
+    if (
+      parsed &&
+      parsed.track &&
+      typeof parsed.track.id === 'string' &&
+      !parsed.track.id.startsWith('local-') &&
+      typeof parsed.currentTimeSec === 'number' &&
+      parsed.currentTimeSec >= 0
+    ) {
+      return parsed;
     }
   } catch {
-    // Ignore storage read failure
+    // ignore storage read error
   }
-  return new Set<TrackId>();
+  return null;
 }
 
-function readPersistedPlayerState(): PersistedPlayerState {
-  if (typeof window === 'undefined') return {};
+function savePlaybackRecovery(track: Track | null, currentTimeSec: number): void {
+  if (typeof window === 'undefined') return;
   try {
-    const raw = window.localStorage.getItem(PLAYER_STATE_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as PersistedPlayerState;
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    if (
+      !track ||
+      track.source === 'local' ||
+      track.id.startsWith('local-') ||
+      track.isDemo
+    ) {
+      return;
+    }
+    // Strip volatile stream URL before saving; fresh URL resolved on resume
+    const safeTrack: Track = {
+      ...track,
+      audioUrl: undefined,
+      lyrics: [],
+      lyricsStatus: undefined,
+    };
+    const payload: PlaybackRecoveryRecord = {
+      track: safeTrack,
+      currentTimeSec: Math.max(0, currentTimeSec),
+      savedAt: Date.now(),
+    };
+    window.localStorage.setItem(RECOVERY_STORAGE_KEY, JSON.stringify(payload));
   } catch {
-    return {};
+    // ignore storage quota errors
   }
 }
 
@@ -201,6 +271,7 @@ export default function App() {
   const reducedMotion = useReducedMotion();
   const isVisible = useDocumentVisible();
   const initialPlayerState = useMemo(() => readPersistedPlayerState(), []);
+  const initialRecovery = useMemo(() => readPlaybackRecovery(), []);
 
   const [theme, setTheme] = useState<ThemeMode>(() => {
     if (typeof document !== 'undefined') {
@@ -215,14 +286,25 @@ export default function App() {
 
   const [catalogTracks, setCatalogTracks] = useState<Track[]>(() => {
     const saved = readPersistedSavedTracks();
-    if (saved.length === 0) return TRACKS;
-    const seen = new Set(TRACKS.map((t) => t.id));
-    return [...TRACKS, ...saved.filter((t) => !seen.has(t.id))];
+    const list = [...TRACKS];
+    const seen = new Set(list.map((t) => t.id));
+    for (const item of saved) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        list.push(item);
+      }
+    }
+    if (initialRecovery?.track && !seen.has(initialRecovery.track.id)) {
+      list.push(initialRecovery.track);
+    }
+    return list;
   });
+
   const [trendingTracks, setTrendingTracks] = useState<Track[]>([]);
   const [localTracks, setLocalTracks] = useState<Track[]>([]);
   const [isLoadingTrending, setIsLoadingTrending] = useState(true);
   const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [lyricsRetryTick, setLyricsRetryTick] = useState(0);
   const [playbackNotice, setPlaybackNotice] = useState<string | null>(null);
 
   const [customPlaylists, setCustomPlaylists] = useState<Playlist[]>(() =>
@@ -238,10 +320,22 @@ export default function App() {
   const [selectedMoodId, setSelectedMoodId] =
     useState<MoodPromptId>('deep-focus');
 
-  // Strict Zero Autoplay Rule: initial playback is always stopped with null currentTrack
-  const [activeTrackId, setActiveTrackId] = useState<TrackId | null>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
+  // Strict Zero Autoplay Rule: restore previous track/time only in paused Resume state
+  const [activeTrackId, setActiveTrackId] = useState<TrackId | null>(
+    () => initialRecovery?.track.id ?? null
+  );
+  const [playbackState, setPlaybackState] = useState<PlaybackState>(() =>
+    initialRecovery ? 'paused' : 'idle'
+  );
+  const [recoveryResumeSec, setRecoveryResumeSec] = useState<number | null>(
+    () =>
+      initialRecovery && initialRecovery.currentTimeSec > 1
+        ? initialRecovery.currentTimeSec
+        : null
+  );
   const [seekVersion, setSeekVersion] = useState(0);
+
+  const isPlaying = playbackState === 'playing';
 
   const [activePlaylistId, setActivePlaylistId] = useState<PlaylistId>(
     () => initialPlayerState.activePlaylistId ?? 'midnight-coding'
@@ -256,8 +350,9 @@ export default function App() {
     readPersistedLikedIds()
   );
 
+  // Neutral DSP by default: spatial OFF, flat EQ 0dB
   const [spatialEnabled, setSpatialEnabled] = useState(
-    () => initialPlayerState.spatialEnabled ?? true
+    () => initialPlayerState.spatialEnabled ?? false
   );
   const [shuffle, setShuffle] = useState(
     () => initialPlayerState.shuffle ?? false
@@ -266,7 +361,7 @@ export default function App() {
     () => initialPlayerState.repeat ?? 'all'
   );
   const [automixEnabled, setAutomixEnabled] = useState<boolean>(
-    () => initialPlayerState.automixEnabled ?? true
+    () => initialPlayerState.automixEnabled ?? false
   );
   const [volume, setVolume] = useState(() =>
     typeof initialPlayerState.volume === 'number'
@@ -307,7 +402,10 @@ export default function App() {
   const mainRef = useRef<HTMLDivElement>(null);
   const lenisRef = useRef<Lenis | null>(null);
   const scrollProgressRef = useRef<HTMLDivElement>(null);
-  const playbackTimeRef = useRef<number>(0);
+  const playbackTimeRef = useRef<number>(
+    initialRecovery?.currentTimeSec ?? 0
+  );
+  const bufferedPctRef = useRef<number>(0);
   const scrollStateRef = useRef<ScrollState>({
     progress: 0,
     velocity: 0,
@@ -327,7 +425,7 @@ export default function App() {
     noticeTimerRef.current = window.setTimeout(() => {
       setPlaybackNotice(null);
       noticeTimerRef.current = null;
-    }, 4500);
+    }, 5000);
   }, []);
 
   const tracksById = useMemo(
@@ -354,7 +452,6 @@ export default function App() {
       .filter((t): t is Track => Boolean(t));
   }, [activeTrackId, queueIds, tracksById]);
 
-  // Showcase 3-track list (prefers Audius streams when loaded, falls back to catalog preview)
   const orderedShowcaseTracks = useMemo(() => {
     const source = trendingTracks.length >= 3 ? trendingTracks : TRACKS;
     return [...source]
@@ -371,11 +468,11 @@ export default function App() {
   );
 
   const playableTracks = useMemo(
-    () => catalogTracks.filter((t) => Boolean(t.audioUrl)),
+    () => catalogTracks.filter((t) => Boolean(t.audioUrl) && !t.isDemo),
     [catalogTracks]
   );
 
-  const canPlay = Boolean(activeTrack?.audioUrl) || playableTracks.length > 0;
+  const canPlay = Boolean(activeTrack) || playableTracks.length > 0;
 
   const registerTracks = useCallback((incoming: Track[]) => {
     if (incoming.length === 0) return;
@@ -386,7 +483,7 @@ export default function App() {
     });
   }, []);
 
-  // Fetch Audius trending tracks on initial load (never autoplays)
+  // Fetch Audius trending tracks on mount (never autoplays)
   useEffect(() => {
     const controller = new AbortController();
     setIsLoadingTrending(true);
@@ -405,7 +502,7 @@ export default function App() {
         }
       })
       .catch(() => {
-        // Offline / network error: no synthetic fallback
+        // Offline / error handled cleanly
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -416,7 +513,7 @@ export default function App() {
     return () => controller.abort();
   }, [registerTracks]);
 
-  // Populate the 4 built-in curated playlists with genre-matched full tracks
+  // Populate curated playlists with genre-matched Audius full tracks
   useEffect(() => {
     const controller = new AbortController();
     Promise.all(
@@ -441,19 +538,44 @@ export default function App() {
         }
       })
       .catch(() => {
-        // Offline / transient network error
+        // Ignore abort / network error
       });
 
     return () => controller.abort();
   }, [registerTracks]);
 
-  // Fetch 3-step synced/plain lyrics (LRCLIB -> Clashgram -> LRCLIB search) whenever activeTrack changes
+  // Fetch verified lyrics on track change (LRCLIB exact -> LRCLIB search -> Clashgram)
+  const handleRetryLyrics = useCallback(() => {
+    if (!activeTrack) return;
+    clearLyricsCacheForTrack(
+      buildLyricsCacheKey({
+        trackId: activeTrack.id,
+        title: activeTrack.title,
+        artist: activeTrack.artist,
+      })
+    );
+    const resetTrack = (list: Track[]) =>
+      list.map((t) =>
+        t.id === activeTrack.id
+          ? { ...t, lyrics: [], lyricsSource: undefined, lyricsStatus: 'idle' as const }
+          : t
+      );
+    setCatalogTracks(resetTrack);
+    setTrendingTracks(resetTrack);
+    setLocalTracks(resetTrack);
+    setLyricsRetryTick((n) => n + 1);
+  }, [activeTrack]);
+
   useEffect(() => {
     if (!activeTrack) {
       setLyricsLoading(false);
       return;
     }
-    if (activeTrack.lyricsSource) {
+    if (
+      activeTrack.lyricsStatus === 'ready' ||
+      activeTrack.lyricsStatus === 'instrumental' ||
+      activeTrack.lyricsStatus === 'empty'
+    ) {
       setLyricsLoading(false);
       return;
     }
@@ -462,19 +584,27 @@ export default function App() {
     setLyricsLoading(true);
     const targetId = activeTrack.id;
 
-    fetchSyncedLyrics(
-      activeTrack.title,
-      activeTrack.artist,
-      activeTrack.durationSec,
-      controller.signal
-    )
+    fetchSyncedLyrics({
+      trackId: activeTrack.id,
+      title: activeTrack.title,
+      artist: activeTrack.artist,
+      album: activeTrack.album,
+      durationSec: activeTrack.durationSec,
+      bypassCache: lyricsRetryTick > 0,
+      signal: controller.signal,
+    })
       .then((result) => {
         if (controller.signal.aborted) return;
 
         const patchTrack = (list: Track[]) =>
           list.map((t) =>
             t.id === targetId
-              ? { ...t, lyrics: result.lines, lyricsSource: result.source }
+              ? {
+                  ...t,
+                  lyrics: result.lines,
+                  lyricsSource: result.source,
+                  lyricsStatus: result.status,
+                }
               : t
           );
 
@@ -483,7 +613,7 @@ export default function App() {
         setLocalTracks(patchTrack);
       })
       .catch(() => {
-        // Ignore abort / transient offline error
+        // Abort / error ignored
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -492,9 +622,9 @@ export default function App() {
       });
 
     return () => controller.abort();
-  }, [activeTrack]);
+  }, [activeTrack, lyricsRetryTick]);
 
-  // Revoke local object URLs and timers on unmount
+  // Revoke object URLs and release engine on unmount
   useEffect(() => {
     return () => {
       if (noticeTimerRef.current !== null) {
@@ -507,17 +637,17 @@ export default function App() {
     };
   }, []);
 
-  // Sync theme attribute and localStorage
+  // Theme persistence
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     try {
       window.localStorage.setItem('soniq-theme', theme);
     } catch {
-      // ignore storage failure in private modes
+      // ignore
     }
   }, [theme]);
 
-  // Persist liked songs, custom playlists, playlist track overrides, and saved track metadata
+  // Liked songs & custom playlist persistence
   useEffect(() => {
     try {
       const persistable = Array.from(likedTrackIds).filter(
@@ -528,7 +658,7 @@ export default function App() {
         JSON.stringify(persistable)
       );
     } catch {
-      // ignore storage failure
+      // ignore
     }
   }, [likedTrackIds]);
 
@@ -560,13 +690,13 @@ export default function App() {
             !t.id.startsWith('local-') &&
             !STUDIO_TRACK_IDS.has(t.id)
         )
-        .map((t) => ({ ...t, lyrics: [] }));
+        .map((t) => ({ ...t, lyrics: [], lyricsStatus: undefined }));
       window.localStorage.setItem(
         SAVED_TRACKS_STORAGE_KEY,
         JSON.stringify(tracksToPersist)
       );
     } catch {
-      // ignore storage failure
+      // ignore
     }
   }, [
     catalogTracks,
@@ -576,7 +706,7 @@ export default function App() {
     playlists,
   ]);
 
-  // Persist player preferences to localStorage (never auto-starts a track)
+  // Player preferences persistence (never auto-starts)
   useEffect(() => {
     try {
       const persistableQueue = queueIds.filter((id) =>
@@ -598,7 +728,7 @@ export default function App() {
         JSON.stringify(payload)
       );
     } catch {
-      // ignore storage failure
+      // ignore
     }
   }, [
     activePlaylistId,
@@ -611,7 +741,29 @@ export default function App() {
     volume,
   ]);
 
-  // Dynamic Album-Art Accent Extraction (16x16 offscreen canvas) -> CSS + 3D rim light
+  // Periodic low-frequency (3s) + pagehide recovery saving (zero per-frame writes)
+  useEffect(() => {
+    const onPageHide = () => {
+      const t = audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+      savePlaybackRecovery(activeTrack, t);
+    };
+    window.addEventListener('pagehide', onPageHide);
+
+    let intervalId: number | null = null;
+    if (isPlaying && activeTrack) {
+      intervalId = window.setInterval(() => {
+        const t = audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+        savePlaybackRecovery(activeTrack, t);
+      }, 3000);
+    }
+
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      if (intervalId !== null) window.clearInterval(intervalId);
+    };
+  }, [activeTrack, isPlaying]);
+
+  // Offscreen 16x16 color extraction -> CSS vars & 3D rim light
   useEffect(() => {
     const fallbackA = activeTrack?.accentHex ?? '#10B981';
     const fallbackB = activeTrack?.secondaryHex ?? '#8B5CF6';
@@ -641,9 +793,9 @@ export default function App() {
     reducedMotion,
   ]);
 
-  // Keep audioEngine gain, EQ & spatial settings synchronized without creating AudioContext
+  // Neutral DSP synchronization (flat EQ, spatial off by default)
   useEffect(() => {
-    audioEngine.setVolume(volume * 0.4);
+    audioEngine.setVolume(volume);
   }, [volume]);
 
   useEffect(() => {
@@ -658,7 +810,7 @@ export default function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
-  // Lenis + GSAP ScrollTrigger Choreography (only active in Showcase mode)
+  // Showcase Lenis + GSAP choreography
   useEffect(() => {
     if (appMode !== 'showcase') return;
     const mainEl = mainRef.current;
@@ -735,9 +887,10 @@ export default function App() {
   const getNextTrackInQueue = useCallback(
     (dir: 1 | -1): Track | null => {
       if (!activeTrack) return null;
-      const streamableQueue = queueIds.filter((id) =>
-        Boolean(tracksById.get(id)?.audioUrl)
-      );
+      const streamableQueue = queueIds.filter((id) => {
+        const t = tracksById.get(id);
+        return Boolean(t?.audioUrl && !t.isDemo);
+      });
       if (streamableQueue.length === 0) return null;
 
       if (shuffle && streamableQueue.length > 1) {
@@ -760,31 +913,33 @@ export default function App() {
     [activeTrack, queueIds, repeat, shuffle, tracksById]
   );
 
-  const startTrackWithStreamResolution = useCallback(
-    (track: Track) => {
+  // Explicit A. loadTrack(track) command: only for new tracks or fresh stream resolution
+  const loadTrack = useCallback(
+    (track: Track, startAtSec = 0, autoPlay = true) => {
       audioEngine.prepareOnUserGesture();
-      playbackTimeRef.current = 0;
+      setRecoveryResumeSec(null);
+      playbackTimeRef.current = startAtSec;
+      bufferedPctRef.current = 0;
       setSeekVersion((v) => v + 1);
       setActiveTrackId(track.id);
-      setIsPlaying(true);
+      savePlaybackRecovery(track, startAtSec);
 
-      if (track.source === 'local') {
-        const started = audioEngine.start(track);
-        setIsPlaying(started);
+      if (track.source === 'local' || track.provider === 'local') {
+        audioEngine.loadTrack(track, startAtSec, autoPlay);
         return;
       }
 
       playRequestIdRef.current += 1;
       const reqId = playRequestIdRef.current;
+      audioEngine.notifyResolvingSource(track.id);
 
       void resolveOfficialAudioStream(track).then(
-        ({ streamUrl, isFullStream, durationSec, bitrate }) => {
+        ({ streamUrl, isFullStream, durationSec, bitrate, codecLabel }) => {
           if (playRequestIdRef.current !== reqId) return;
           if (!streamUrl) {
-            audioEngine.stop();
-            setIsPlaying(false);
+            setPlaybackState('error');
             showNotice(
-              `No playable stream found for "${track.title}". Import local MP3/WAV/FLAC or try another song.`
+              `No playable stream found for "${track.title}". Import local audio in Your Library or try another track.`
             );
             return;
           }
@@ -793,14 +948,10 @@ export default function App() {
             ...track,
             audioUrl: streamUrl,
             durationSec: durationSec ?? track.durationSec,
-            source: isFullStream
-              ? track.source === 'itunes'
-                ? 'saavn'
-                : track.source
-              : 'itunes',
+            isPreview: !isFullStream,
             bitrate:
-              bitrate ??
-              (isFullStream ? 'FULL OFFICIAL STREAM' : 'OFFICIAL 30S PREVIEW'),
+              bitrate ?? (isFullStream ? 'MP3 STREAM' : 'PREVIEW CLIP'),
+            codecLabel: codecLabel ?? track.codecLabel,
           };
 
           setCatalogTracks((prev) =>
@@ -810,40 +961,25 @@ export default function App() {
             prev.map((t) => (t.id === track.id ? resolvedTrack : t))
           );
 
-          const started = audioEngine.start(resolvedTrack);
-          setIsPlaying(started);
+          audioEngine.loadTrack(resolvedTrack, startAtSec, autoPlay);
         }
       );
     },
     [showNotice]
   );
 
-  const advanceTrackOnEnd = useCallback(() => {
-    if (!activeTrack) {
-      setIsPlaying(false);
-      return;
-    }
-    if (repeat === 'one') {
-      audioEngine.seek(0);
-      const ok = audioEngine.start(activeTrack);
-      playbackTimeRef.current = 0;
-      setSeekVersion((v) => v + 1);
-      setIsPlaying(ok);
-      return;
-    }
-    const next = getNextTrackInQueue(1);
-    if (!next) {
-      setIsPlaying(false);
-      audioEngine.stop();
-      playbackTimeRef.current = 0;
-      setSeekVersion((v) => v + 1);
-      return;
-    }
-    startTrackWithStreamResolution(next);
-  }, [activeTrack, getNextTrackInQueue, repeat, startTrackWithStreamResolution]);
-
-  // Sync HTMLAudioElement metadata duration, ended, and stream errors
+  // Subscribe to native media event state machine
   useEffect(() => {
+    audioEngine.setOnStateChange((snapshot) => {
+      bufferedPctRef.current = snapshot.bufferedPct;
+      if (!audioEngine.isLoadedForTrack(activeTrackId ?? '') && !snapshot.trackId) {
+        if (snapshot.state === 'idle' && recoveryResumeSec !== null) {
+          return;
+        }
+      }
+      setPlaybackState(snapshot.state);
+    });
+
     audioEngine.setOnDurationChange((realDurationSec, reportedTrackId) => {
       const targetId = reportedTrackId ?? activeTrack?.id;
       if (!targetId) return;
@@ -859,41 +995,67 @@ export default function App() {
         )
       );
     });
-    audioEngine.setOnEnded(advanceTrackOnEnd);
+
     audioEngine.setOnPreviewFallback((failedTrack) => {
       if (!failedTrack) return;
       const downgraded: Track = {
         ...failedTrack,
         durationSec: 30,
+        isPreview: true,
         source: 'itunes',
-        bitrate: 'OFFICIAL 30S PREVIEW',
+        bitrate: 'PREVIEW CLIP',
+        qualityKind: 'aac-preview',
         audioUrl: failedTrack.previewUrl ?? failedTrack.audioUrl,
       };
       setCatalogTracks((prev) =>
         prev.map((t) => (t.id === failedTrack.id ? downgraded : t))
       );
-      setTrendingTracks((prev) =>
-        prev.map((t) => (t.id === failedTrack.id ? downgraded : t))
-      );
     });
-    audioEngine.setOnPlaybackError((failedTrack) => {
-      setIsPlaying(false);
+
+    audioEngine.setOnPlaybackError((failedTrack, reason) => {
       showNotice(
-        failedTrack?.audioUrl
-          ? `Unable to stream "${failedTrack.title}" (offline or CORS blocked). Try another song or import local MP3/WAV/FLAC.`
-          : 'No playable stream found for this track. Search an official song or import local MP3/WAV/FLAC.'
+        failedTrack?.title
+          ? `Unable to play "${failedTrack.title}": ${
+              reason ?? 'stream unavailable or CORS/Range restricted'
+            }.`
+          : 'Audio stream unavailable.'
       );
     });
 
     return () => {
+      audioEngine.setOnStateChange(null);
       audioEngine.setOnDurationChange(null);
-      audioEngine.setOnEnded(null);
       audioEngine.setOnPreviewFallback(null);
       audioEngine.setOnPlaybackError(null);
     };
-  }, [activeTrack, advanceTrackOnEnd, showNotice]);
+  }, [activeTrack?.id, activeTrackId, recoveryResumeSec, showNotice]);
 
-  // High-precision playback clock (200ms) + Automix (3s Crossfade) & pre-buffering
+  // Handle track end
+  const advanceTrackOnEnd = useCallback(() => {
+    if (!activeTrack) {
+      setPlaybackState('ended');
+      return;
+    }
+    if (repeat === 'one') {
+      audioEngine.replayCurrentTrack();
+      playbackTimeRef.current = 0;
+      setSeekVersion((v) => v + 1);
+      return;
+    }
+    const next = getNextTrackInQueue(1);
+    if (!next) {
+      setPlaybackState('ended');
+      return;
+    }
+    loadTrack(next, 0, true);
+  }, [activeTrack, getNextTrackInQueue, loadTrack, repeat]);
+
+  useEffect(() => {
+    audioEngine.setOnEnded(advanceTrackOnEnd);
+    return () => audioEngine.setOnEnded(null);
+  }, [advanceTrackOnEnd]);
+
+  // 60fps requestAnimationFrame playhead tracking + Automix 3s crossfade
   useEffect(() => {
     preloadedForTrackRef.current = null;
     crossfadedForTrackRef.current = null;
@@ -968,6 +1130,31 @@ export default function App() {
     repeat,
   ]);
 
+  // Explicit B/C pause() and resume() — NEVER calls loadTrack when resuming loaded audio
+  const pauseTrack = useCallback(() => {
+    playRequestIdRef.current += 1;
+    const exactTime = audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+    playbackTimeRef.current = exactTime;
+    audioEngine.pause();
+    savePlaybackRecovery(activeTrack, exactTime);
+    setSeekVersion((v) => v + 1);
+  }, [activeTrack]);
+
+  const resumeTrack = useCallback(() => {
+    if (!activeTrack) return;
+    audioEngine.prepareOnUserGesture();
+    setRecoveryResumeSec(null);
+
+    // Same element + same source loaded -> resume from exact paused timestamp
+    if (audioEngine.isLoadedForTrack(activeTrack.id)) {
+      audioEngine.resume(activeTrack.id);
+      return;
+    }
+
+    // Restored after reload (element not loaded yet) -> resolve fresh stream URL + seek to saved position
+    loadTrack(activeTrack, playbackTimeRef.current, true);
+  }, [activeTrack, loadTrack]);
+
   const handleTogglePlay = useCallback(() => {
     if (!activeTrack) {
       const firstPlayable =
@@ -975,38 +1162,48 @@ export default function App() {
         playableTracks[0];
       if (!firstPlayable) {
         showNotice(
-          'No live stream loaded yet. Search a song or import local MP3, WAV, or FLAC files in Your Library.'
+          'No stream loaded yet. Search the catalog or import local audio files in Your Library.'
         );
         return;
       }
-      startTrackWithStreamResolution(firstPlayable);
+      loadTrack(firstPlayable, 0, true);
+      return;
+    }
+
+    if (playbackState === 'ended') {
+      audioEngine.prepareOnUserGesture();
+      if (!audioEngine.replayCurrentTrack()) {
+        loadTrack(activeTrack, 0, true);
+      }
       return;
     }
 
     if (isPlaying) {
-      playRequestIdRef.current += 1;
-      playbackTimeRef.current =
-        audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
-      audioEngine.pause();
-      setIsPlaying(false);
-      setSeekVersion((v) => v + 1);
+      pauseTrack();
     } else {
-      audioEngine.prepareOnUserGesture();
-      const resumed = audioEngine.resume(activeTrack);
-      if (resumed) {
-        setIsPlaying(true);
-      } else {
-        startTrackWithStreamResolution(activeTrack);
-      }
+      resumeTrack();
     }
   }, [
     activeTrack,
     isPlaying,
+    loadTrack,
+    pauseTrack,
     playableTracks,
+    playbackState,
     queueIds,
+    resumeTrack,
     showNotice,
-    startTrackWithStreamResolution,
   ]);
+
+  const handleReplayTrack = useCallback(() => {
+    if (!activeTrack) return;
+    audioEngine.prepareOnUserGesture();
+    playbackTimeRef.current = 0;
+    setSeekVersion((v) => v + 1);
+    if (!audioEngine.replayCurrentTrack()) {
+      loadTrack(activeTrack, 0, true);
+    }
+  }, [activeTrack, loadTrack]);
 
   const handleSelectTrack = useCallback(
     (id: TrackId, autoplay = true, customQueue?: TrackId[]) => {
@@ -1015,69 +1212,64 @@ export default function App() {
       if (customQueue && customQueue.length > 0) {
         setQueueIds(customQueue);
       }
-      if (!chosen.audioUrl && !chosen.previewUrl && chosen.source === 'studio') {
-        playRequestIdRef.current += 1;
-        audioEngine.stop();
-        setIsPlaying(false);
+      if (chosen.isDemo && !chosen.audioUrl) {
         showNotice(
-          `"${chosen.title}" has no remote stream offline. Search an official song or import local MP3/WAV/FLAC.`
+          `"${chosen.title}" is an offline demo entry. Pick a live Audius stream or import your own audio file.`
         );
         return;
       }
-      if (autoplay) {
-        startTrackWithStreamResolution(chosen);
-      } else {
-        setActiveTrackId(id);
-        playbackTimeRef.current = 0;
-        setSeekVersion((v) => v + 1);
+      // Same track already loaded -> toggle pause/resume cleanly instead of restarting at 0:00
+      if (activeTrackId === id && audioEngine.isLoadedForTrack(id) && autoplay) {
+        if (isPlaying) pauseTrack();
+        else resumeTrack();
+        return;
       }
+      loadTrack(chosen, 0, autoplay);
     },
-    [showNotice, startTrackWithStreamResolution, tracksById]
+    [
+      activeTrackId,
+      isPlaying,
+      loadTrack,
+      pauseTrack,
+      resumeTrack,
+      showNotice,
+      tracksById,
+    ]
   );
 
-  const handleImportLocalFiles = useCallback((files: FileList | File[]) => {
-    const fileArray = Array.from(files).filter(
-      (f) =>
-        f.type.startsWith('audio/') ||
-        /\.(mp3|wav|flac|ogg|m4a|aac)$/i.test(f.name)
-    );
-    if (fileArray.length === 0) return;
-
-    const imported = fileArray.map((file) => {
-      const track = createTrackFromLocalFile(file);
-      if (track.audioUrl) {
-        objectUrlsRef.current.push(track.audioUrl);
+  const handleImportLocalFiles = useCallback(
+    (files: FileList | File[]) => {
+      const { tracks: imported, unsupportedFiles } = importLocalAudioFiles(files);
+      if (unsupportedFiles.length > 0) {
+        showNotice(
+          `Skipped unsupported audio format: ${unsupportedFiles[0]}`
+        );
       }
-      return track;
-    });
+      if (imported.length === 0) return;
 
-    setLocalTracks((prev) => [...imported, ...prev]);
-    setCatalogTracks((prev) => [...imported, ...prev]);
+      for (const t of imported) {
+        if (t.audioUrl) objectUrlsRef.current.push(t.audioUrl);
+      }
 
-    const first = imported[0];
-    const localQueue = imported.map((t) => t.id);
-    setQueueIds(localQueue);
-    setActiveTrackId(first.id);
-    playbackTimeRef.current = 0;
-    setSeekVersion((v) => v + 1);
-    const started = audioEngine.start(first);
-    setIsPlaying(started);
-  }, []);
+      setLocalTracks((prev) => [...imported, ...prev]);
+      setCatalogTracks((prev) => [...imported, ...prev]);
 
+      const first = imported[0];
+      setQueueIds(imported.map((t) => t.id));
+      loadTrack(first, 0, true);
+    },
+    [loadTrack, showNotice]
+  );
+
+  // Separate D. nextTrack / previousTrack (always resets new track to 0:00)
   const handleStepTrack = useCallback(
     (dir: 1 | -1) => {
       if (!activeTrack) return;
       const next = getNextTrackInQueue(dir);
       if (!next) return;
-      if (isPlaying) {
-        startTrackWithStreamResolution(next);
-      } else {
-        setActiveTrackId(next.id);
-        playbackTimeRef.current = 0;
-        setSeekVersion((v) => v + 1);
-      }
+      loadTrack(next, 0, isPlaying);
     },
-    [activeTrack, getNextTrackInQueue, isPlaying, startTrackWithStreamResolution]
+    [activeTrack, getNextTrackInQueue, isPlaying, loadTrack]
   );
 
   const handleToggleSpatial = useCallback(() => {
@@ -1107,18 +1299,27 @@ export default function App() {
     [isMuted]
   );
 
+  // Separate E. seek(seconds) (preserves play/pause state & stores pending seek)
   const handleScrub = useCallback(
     (nextSec: number) => {
       if (!activeTrack) return;
       const clamped = Math.max(0, Math.min(nextSec, activeTrack.durationSec));
       playbackTimeRef.current = clamped;
-      audioEngine.seek(clamped);
+      setRecoveryResumeSec(null);
+
+      if (audioEngine.isLoadedForTrack(activeTrack.id)) {
+        audioEngine.seek(clamped);
+      } else {
+        // Restoring seek before user pressed Play -> load source at clamped position (stay paused)
+        loadTrack(activeTrack, clamped, false);
+      }
+      savePlaybackRecovery(activeTrack, clamped);
       setSeekVersion((v) => v + 1);
     },
-    [activeTrack]
+    [activeTrack, loadTrack]
   );
 
-  // Global keyboard shortcuts: Space (play/pause), ArrowLeft/ArrowRight (seek ±5s)
+  // Global keyboard shortcuts respecting inputs and sliders
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -1163,11 +1364,8 @@ export default function App() {
   const handleToggleLike = useCallback((trackId: TrackId) => {
     setLikedTrackIds((prev) => {
       const next = new Set(prev);
-      if (next.has(trackId)) {
-        next.delete(trackId);
-      } else {
-        next.add(trackId);
-      }
+      if (next.has(trackId)) next.delete(trackId);
+      else next.add(trackId);
       return next;
     });
   }, []);
@@ -1190,7 +1388,7 @@ export default function App() {
         subtitle: 'Custom Playlist · Local Vault',
         description: 'Your personal SONIQ collection persisted locally.',
         category: 'playlists',
-        isLossless: true,
+        isLossless: false,
         isAiMix: false,
         isCustom: true,
         accentHex: palette.accentHex,
@@ -1288,7 +1486,6 @@ export default function App() {
     );
   }, []);
 
-  // Reorder queue by mood only (Zero Autoplay Rule: never starts playback)
   const handleSelectMood = useCallback(
     (moodId: MoodPromptId) => {
       setSelectedMoodId(moodId);
@@ -1328,9 +1525,10 @@ export default function App() {
     setAppMode('showcase');
   }, []);
 
+  const shouldRender3D = appMode === 'showcase' || stageMode;
+
   return (
     <div className="relative min-h-[100dvh] selection:bg-emerald-500/30">
-      {/* Skip to Main Content Link for Keyboard Accessibility */}
       <a
         href={appMode === 'player' ? '#player-main-scroll' : '#chapter-hero'}
         className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:px-4 focus:py-2.5 focus:rounded-full focus:text-xs focus:font-semibold focus:text-white focus:bg-emerald-600 focus:shadow-lg"
@@ -1338,20 +1536,24 @@ export default function App() {
         Skip to main content
       </a>
 
-      {/* Persistent Fixed 3D WebGL Stage */}
-      <SceneCanvas
-        theme={theme}
-        appMode={appMode}
-        stageMode={stageMode}
-        scrollStateRef={scrollStateRef}
-        isPlaying={isPlaying}
-        bpm={activeTrack?.bpm ?? 88}
-        spatialEnabled={spatialEnabled}
-        dynamicPrimaryHex={dynamicAccent.primaryHex}
-        dynamicSecondaryHex={dynamicAccent.secondaryHex}
-        reducedMotion={reducedMotion}
-        isVisible={isVisible}
-      />
+      {/* Lazy-Loaded 3D WebGL Stage (only mounted for Showcase or explicit 3D Stage Mode) */}
+      {shouldRender3D && (
+        <Suspense fallback={null}>
+          <LazySceneCanvas
+            theme={theme}
+            appMode={appMode}
+            stageMode={stageMode}
+            scrollStateRef={scrollStateRef}
+            isPlaying={isPlaying}
+            bpm={activeTrack?.bpm ?? 88}
+            spatialEnabled={spatialEnabled}
+            dynamicPrimaryHex={dynamicAccent.primaryHex}
+            dynamicSecondaryHex={dynamicAccent.secondaryHex}
+            reducedMotion={reducedMotion}
+            isVisible={isVisible}
+          />
+        </Suspense>
+      )}
 
       <AnimatePresence mode="wait">
         {appMode === 'showcase' ? (
@@ -1362,7 +1564,6 @@ export default function App() {
             exit={reducedMotion ? undefined : { opacity: 0 }}
             transition={{ duration: 0.28, ease: 'easeOut' }}
           >
-            {/* Floating Glass Navbar + Top Scroll Progress Bar */}
             <Navbar
               theme={theme}
               onToggleTheme={handleToggleTheme}
@@ -1373,7 +1574,6 @@ export default function App() {
               scrollProgressRef={scrollProgressRef}
             />
 
-            {/* 4-Chapter Scrollable Narrative Foreground */}
             <main ref={mainRef} className="relative z-10">
               <HeroChapter
                 onOpenWebPlayer={handleOpenWebPlayer}
@@ -1431,9 +1631,16 @@ export default function App() {
               activeTrack={activeTrack}
               canPlay={canPlay}
               playbackNotice={playbackNotice}
+              playbackState={playbackState}
               isPlaying={isPlaying}
               playbackTimeRef={playbackTimeRef}
+              bufferedPctRef={bufferedPctRef}
               seekVersion={seekVersion}
+              recoveryResumeSec={recoveryResumeSec}
+              onDismissRecovery={() => setRecoveryResumeSec(null)}
+              onResumeRecovery={resumeTrack}
+              onReplayTrack={handleReplayTrack}
+              onRetryLyrics={handleRetryLyrics}
               spatialEnabled={spatialEnabled}
               isMuted={isMuted}
               volume={volume}

@@ -1,10 +1,11 @@
 import { useEffect, useState, type RefObject } from 'react';
-import { ArrowLeft, Maximize2, Menu, Moon, Sun } from 'lucide-react';
+import { ArrowLeft, Menu, Moon, Play, Sun, X } from 'lucide-react';
 import { GENRE_TILES, MOOD_PROMPTS } from '../../data/tracks';
 import type { EqSettings } from '../../lib/audioEngine';
 import type {
   LibraryFilter,
   MoodPromptId,
+  PlaybackState,
   PlayerNavView,
   Playlist,
   PlaylistId,
@@ -15,7 +16,7 @@ import type {
 } from '../../types/soniq';
 import { HomeView } from './HomeView';
 import { LyricsView } from './LyricsView';
-import { NowPlayingBar } from './NowPlayingBar';
+import { formatTimeShort, NowPlayingBar } from './NowPlayingBar';
 import { PlayerSidebar } from './PlayerSidebar';
 import { PlaylistView } from './PlaylistView';
 import { QueueDrawer } from './QueueDrawer';
@@ -34,9 +35,16 @@ interface WebPlayerShellProps {
   activeTrack: Track | null;
   canPlay: boolean;
   playbackNotice: string | null;
+  playbackState: PlaybackState;
   isPlaying: boolean;
   playbackTimeRef: RefObject<number>;
+  bufferedPctRef: RefObject<number>;
   seekVersion: number;
+  recoveryResumeSec: number | null;
+  onDismissRecovery: () => void;
+  onResumeRecovery: () => void;
+  onReplayTrack: () => void;
+  onRetryLyrics: () => void;
   spatialEnabled: boolean;
   isMuted: boolean;
   volume: number;
@@ -88,9 +96,16 @@ export function WebPlayerShell({
   activeTrack,
   canPlay,
   playbackNotice,
+  playbackState,
   isPlaying,
   playbackTimeRef,
+  bufferedPctRef,
   seekVersion,
+  recoveryResumeSec,
+  onDismissRecovery,
+  onResumeRecovery,
+  onReplayTrack,
+  onRetryLyrics,
   spatialEnabled,
   isMuted,
   volume,
@@ -203,6 +218,7 @@ export function WebPlayerShell({
           theme={theme}
           reducedMotion={reducedMotion}
           onSeek={onScrub}
+          onRetryLyrics={onRetryLyrics}
           onExitStageMode={() => onSetStageMode(false)}
           onToggleTheme={onToggleTheme}
         />
@@ -288,20 +304,6 @@ export function WebPlayerShell({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={onToggleStageMode}
-                  className="focus-ring h-10 px-3.5 rounded-full border text-xs font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
-                  style={{
-                    backgroundColor: 'rgba(139, 92, 246, 0.14)',
-                    borderColor: 'rgba(139, 92, 246, 0.42)',
-                    color: 'var(--accent-violet-text)',
-                  }}
-                >
-                  <Maximize2 className="size-3.5" aria-hidden="true" />
-                  <span className="whitespace-nowrap">3D Stage Mode</span>
-                </button>
-
-                <button
-                  type="button"
                   onClick={onToggleTheme}
                   aria-label={
                     isLight
@@ -341,6 +343,47 @@ export function WebPlayerShell({
               tabIndex={-1}
               className="flex-1 overflow-y-auto px-4 sm:px-6 pt-5 pb-4 focus:outline-none"
             >
+              {recoveryResumeSec !== null && activeTrack && !isPlaying && (
+                <div
+                  role="region"
+                  aria-label="Resume last playback session"
+                  className="mb-4 px-4 py-2.5 rounded-2xl border flex flex-wrap items-center justify-between gap-3"
+                  style={{
+                    backgroundColor: 'rgba(16, 185, 129, 0.12)',
+                    borderColor: 'rgba(16, 185, 129, 0.42)',
+                  }}
+                >
+                  <div className="text-xs sm:text-sm min-w-0">
+                    <span className="font-semibold">
+                      {activeTrack.title}
+                    </span>{' '}
+                    <span style={{ color: 'var(--text-secondary)' }}>
+                      paused at {formatTimeShort(recoveryResumeSec)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onResumeRecovery}
+                      className="focus-ring h-8 px-3.5 rounded-full text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                      style={{ backgroundColor: 'var(--accent-emerald)' }}
+                    >
+                      <Play className="size-3 fill-current" aria-hidden="true" />
+                      <span>Resume</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onDismissRecovery}
+                      aria-label="Dismiss resume banner"
+                      className="focus-ring size-8 rounded-full flex items-center justify-center cursor-pointer"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      <X className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {playbackNotice && (
                 <div
                   role="status"
@@ -447,6 +490,7 @@ export function WebPlayerShell({
                   onTogglePlay={onTogglePlay}
                   onToggleLike={() => activeTrack && onToggleLike(activeTrack.id)}
                   onSeek={onScrub}
+                  onRetryLyrics={onRetryLyrics}
                 />
               )}
             </div>
@@ -471,8 +515,9 @@ export function WebPlayerShell({
       <NowPlayingBar
         activeTrack={activeTrack}
         canPlay={canPlay}
-        isPlaying={isPlaying}
+        playbackState={playbackState}
         playbackTimeRef={playbackTimeRef}
+        bufferedPctRef={bufferedPctRef}
         seekVersion={seekVersion}
         isLiked={activeTrack ? likedTrackIds.has(activeTrack.id) : false}
         shuffle={shuffle}
@@ -488,6 +533,7 @@ export function WebPlayerShell({
         volume={volume}
         isMuted={isMuted}
         onTogglePlay={onTogglePlay}
+        onReplayTrack={onReplayTrack}
         onStepTrack={onStepTrack}
         onScrub={onScrub}
         onToggleLike={() => activeTrack && onToggleLike(activeTrack.id)}

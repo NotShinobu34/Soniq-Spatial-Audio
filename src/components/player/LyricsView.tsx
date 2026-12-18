@@ -15,6 +15,7 @@ interface LyricsViewProps {
   onTogglePlay: () => void;
   onToggleLike: () => void;
   onSeek: (sec: number) => void;
+  onRetryLyrics?: () => void;
 }
 
 export function LyricsView({
@@ -28,6 +29,7 @@ export function LyricsView({
   onTogglePlay,
   onToggleLike,
   onSeek,
+  onRetryLyrics,
 }: LyricsViewProps) {
   if (!track) {
     return (
@@ -70,13 +72,17 @@ export function LyricsView({
 
   const statusBadge = lyricsLoading
     ? 'MATCHING'
+    : track.lyricsStatus === 'instrumental' || track.lyricsSource === 'instrumental'
+    ? 'INSTRUMENTAL'
+    : track.lyricsStatus === 'error'
+    ? 'ERROR'
     : track.lyrics.length === 0
     ? 'NO LYRICS'
     : isPreviewClip
     ? '30S PREVIEW'
     : isSyncedSource
     ? 'TIME-SYNCED'
-    : 'FULL LYRICS';
+    : 'PLAIN LYRICS';
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pb-6 items-start">
@@ -241,6 +247,7 @@ export function LyricsView({
           trackId={track.id}
           lyrics={track.lyrics}
           lyricsSource={track.lyricsSource}
+          lyricsStatus={track.lyricsStatus}
           playbackTimeRef={playbackTimeRef}
           seekVersion={seekVersion}
           isPlaying={isPlaying}
@@ -248,6 +255,7 @@ export function LyricsView({
           lyricsLoading={lyricsLoading}
           reducedMotion={reducedMotion}
           onSeek={onSeek}
+          onRetryLyrics={onRetryLyrics}
         />
       </div>
     </div>

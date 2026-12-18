@@ -80,6 +80,7 @@ export function SandboxChapter({
   const scrubberRef = useRef<HTMLInputElement>(null);
   const elapsedRef = useRef<HTMLSpanElement>(null);
   const isScrubbingRef = useRef(false);
+  const dragPreviewSecRef = useRef(0);
   const lastSecondRef = useRef(-1);
 
   const activeMood = useMemo(
@@ -384,14 +385,28 @@ export function SandboxChapter({
                     defaultValue={0}
                     onPointerDown={() => {
                       isScrubbingRef.current = true;
+                      dragPreviewSecRef.current = playbackTimeRef.current;
                     }}
                     onPointerUp={() => {
+                      if (!isScrubbingRef.current) return;
                       isScrubbingRef.current = false;
+                      onScrub(dragPreviewSecRef.current);
                     }}
                     onPointerCancel={() => {
+                      if (!isScrubbingRef.current) return;
                       isScrubbingRef.current = false;
+                      onScrub(dragPreviewSecRef.current);
                     }}
-                    onChange={(e) => onScrub(Number(e.target.value))}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      dragPreviewSecRef.current = next;
+                      if (elapsedRef.current) {
+                        elapsedRef.current.textContent = formatTimecode(next);
+                      }
+                      if (!isScrubbingRef.current) {
+                        onScrub(next);
+                      }
+                    }}
                     aria-label="Seek track timeline"
                     className="focus-ring soniq-range w-full disabled:opacity-45 disabled:cursor-not-allowed"
                     style={{

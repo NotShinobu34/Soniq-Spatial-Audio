@@ -96,7 +96,7 @@ export function Navbar({
                     : 'var(--text-muted)',
                 }}
               />
-              {isPlaying ? 'LIVE AUDIO' : 'SPATIAL 24-BIT'}
+              {isPlaying ? 'LIVE AUDIO' : 'SPATIAL AUDIO'}
             </span>
           </button>
 

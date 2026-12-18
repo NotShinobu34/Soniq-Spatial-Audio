@@ -1,4 +1,4 @@
-import type { Track } from '../types/soniq';
+import type { PlaybackState, Track } from '../types/soniq';
 
 export interface FrequencyBands {
   bass: number;
@@ -15,6 +15,16 @@ export interface EqSettings {
   brilliance14k: number;
 }
 
+export interface PlaybackSnapshot {
+  state: PlaybackState;
+  trackId: string | null;
+  currentTimeSec: number;
+  durationSec: number;
+  bufferedPct: number;
+  isSeekable: boolean;
+  errorMessage: string | null;
+}
+
 export const DEFAULT_EQ_SETTINGS: EqSettings = {
   subBass60: 0,
   bass230: 0,
@@ -26,10 +36,15 @@ export const DEFAULT_EQ_SETTINGS: EqSettings = {
 interface AudioDeck {
   id: 'A' | 'B';
   audioEl: HTMLAudioElement | null;
+  mediaSource: MediaElementAudioSourceNode | null;
   gainNode: GainNode | null;
   currentMediaUrl: string | null;
   preloadedUrl: string | null;
+  preloadedTrack: Track | null;
   fadeStopTimer: number | null;
+  pendingSeekSec: number | null;
+  resumeAfterSeek: boolean;
+  userPaused: boolean;
   sessionId: number;
   track: Track | null;
 }
@@ -38,21 +53,26 @@ function createEmptyDeck(id: 'A' | 'B'): AudioDeck {
   return {
     id,
     audioEl: null,
+    mediaSource: null,
     gainNode: null,
     currentMediaUrl: null,
     preloadedUrl: null,
+    preloadedTrack: null,
     fadeStopTimer: null,
+    pendingSeekSec: null,
+    resumeAfterSeek: false,
+    userPaused: false,
     sessionId: 0,
     track: null,
   };
 }
 
 /**
- * Singleton Web Audio spatial, 5-band parametric EQ, dual-deck crossfade,
- * and FFT analysis engine for SONIQ.
+ * Single persistent audio engine managing two reusable HTMLAudioElement decks,
+ * a flat-by-default 5-band parametric EQ, optional spatial bus, stereo AnalyserNode,
+ * native media state machine, TimeRanges buffer tracking, and pending seeks.
  *
- * Strictly plays real HTMLAudioElement streams (with crossOrigin="anonymous")
- * or user-imported local files. Contains zero procedural/synthetic audio generation.
+ * Strictly plays real media URLs / user-imported local files; zero synthetic audio.
  */
 export class SpatialAudioEngine {
   private static instance: SpatialAudioEngine | null = null;
@@ -66,16 +86,16 @@ export class SpatialAudioEngine {
   private eq910: BiquadFilterNode | null = null;
   private eq3600: BiquadFilterNode | null = null;
   private eq14000: BiquadFilterNode | null = null;
-  private delayNode: DelayNode | null = null;
   private delayFeedback: GainNode | null = null;
+  private delaySendGain: GainNode | null = null;
 
   private readonly deckA: AudioDeck = createEmptyDeck('A');
   private readonly deckB: AudioDeck = createEmptyDeck('B');
   private activeDeckId: 'A' | 'B' = 'A';
 
   private eqSettings: EqSettings = { ...DEFAULT_EQ_SETTINGS };
+  private eqHeadroomScale = 1.0;
 
-  // Pre-allocated buffers for zero-allocation 60fps/120fps reads
   private readonly dataArray: Uint8Array<ArrayBuffer> = new Uint8Array(
     new ArrayBuffer(128)
   );
@@ -86,7 +106,6 @@ export class SpatialAudioEngine {
     energy: 0,
   };
 
-  // Precomputed FFT bin boundaries for 20-140 Hz, 140-2000 Hz, and 2000+ Hz
   private bassEndBin = 1;
   private midStartBin = 1;
   private midEndBin = 10;
@@ -94,16 +113,25 @@ export class SpatialAudioEngine {
   private trebleEndBin = 64;
 
   private panRaf: number | null = null;
-  private isPlaying = false;
-  private spatialEnabled = true;
+  private playbackState: PlaybackState = 'idle';
+  private bufferedPct = 0;
+  private isSeekable = true;
+  private lastErrorMessage: string | null = null;
+
+  // Spatial processing OFF by default for pure flat uncolored stereo output
+  private spatialEnabled = false;
   private isMuted = false;
-  private volume = 0.28;
+  private volume = 0.72;
+
   private onEndedCb: (() => void) | null = null;
   private onDurationCb:
     | ((durationSec: number, trackId?: string) => void)
     | null = null;
-  private onPlaybackErrorCb: ((track: Track | null) => void) | null = null;
+  private onPlaybackErrorCb:
+    | ((track: Track | null, reason?: string) => void)
+    | null = null;
   private onPreviewFallbackCb: ((track: Track | null) => void) | null = null;
+  private onStateChangeCb: ((snapshot: PlaybackSnapshot) => void) | null = null;
 
   private constructor() {}
 
@@ -122,6 +150,82 @@ export class SpatialAudioEngine {
     return this.activeDeckId === 'A' ? this.deckB : this.deckA;
   }
 
+  private computeEqHeadroomScale(eq: EqSettings): number {
+    const maxBoost = Math.max(
+      0,
+      eq.subBass60,
+      eq.bass230,
+      eq.mid910,
+      eq.presence3k6,
+      eq.brilliance14k
+    );
+    if (maxBoost <= 0.5) return 1.0;
+    // Attenuate proportional to max positive boost to prevent digital clipping
+    return Math.pow(10, -(maxBoost * 0.65) / 20);
+  }
+
+  private computeTargetMasterGain(): number {
+    if (this.isMuted) return 0;
+    return Math.max(0, Math.min(1, this.volume * this.eqHeadroomScale));
+  }
+
+  private emitSnapshot(): void {
+    if (!this.onStateChangeCb) return;
+    const deck = this.getActiveDeck();
+    const audio = deck.audioEl;
+    const durationSec =
+      audio && Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : deck.track?.durationSec ?? 0;
+    const currentTimeSec =
+      audio && Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+
+    this.onStateChangeCb({
+      state: this.playbackState,
+      trackId: deck.track?.id ?? null,
+      currentTimeSec,
+      durationSec,
+      bufferedPct: this.bufferedPct,
+      isSeekable: this.isSeekable,
+      errorMessage: this.lastErrorMessage,
+    });
+  }
+
+  private setState(next: PlaybackState, errorMessage: string | null = null): void {
+    this.playbackState = next;
+    this.lastErrorMessage = errorMessage;
+    this.emitSnapshot();
+  }
+
+  private updateBufferedMetrics(deck: AudioDeck): void {
+    if (this.activeDeckId !== deck.id || !deck.audioEl) return;
+    const audio = deck.audioEl;
+    const duration =
+      Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : deck.track?.durationSec ?? 0;
+
+    this.isSeekable = audio.seekable.length > 0;
+
+    if (duration <= 0 || audio.buffered.length === 0) {
+      this.bufferedPct = 0;
+      return;
+    }
+
+    const current = audio.currentTime || 0;
+    let bufferedEnd = 0;
+    for (let i = 0; i < audio.buffered.length; i++) {
+      const start = audio.buffered.start(i);
+      const end = audio.buffered.end(i);
+      if (current >= start - 0.5 && current <= end + 0.5) {
+        bufferedEnd = Math.max(bufferedEnd, end);
+      } else if (end > bufferedEnd) {
+        bufferedEnd = end;
+      }
+    }
+    this.bufferedPct = Math.min(100, Math.max(0, (bufferedEnd / duration) * 100));
+  }
+
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
 
@@ -135,7 +239,8 @@ export class SpatialAudioEngine {
       const ctx = new AudioCtx();
 
       const masterGain = ctx.createGain();
-      masterGain.gain.value = this.isMuted ? 0 : this.volume;
+      this.eqHeadroomScale = this.computeEqHeadroomScale(this.eqSettings);
+      masterGain.gain.value = this.computeTargetMasterGain();
 
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
@@ -146,7 +251,7 @@ export class SpatialAudioEngine {
       const panner = ctx.createStereoPanner();
       panner.pan.value = 0;
 
-      // 5-band parametric EQ chain: 60Hz, 230Hz, 910Hz, 3.6kHz, 14kHz
+      // 5-band parametric EQ chain (0 dB flat by default)
       const eq60 = ctx.createBiquadFilter();
       eq60.type = 'lowshelf';
       eq60.frequency.value = 60;
@@ -175,11 +280,15 @@ export class SpatialAudioEngine {
       eq14000.frequency.value = 14000;
       eq14000.gain.value = this.eqSettings.brilliance14k;
 
+      // Isolated wet spatial delay bus (gain = 0 when spatialEnabled is false)
       const delayNode = ctx.createDelay(1.0);
-      delayNode.delayTime.value = this.spatialEnabled ? 0.29 : 0.12;
+      delayNode.delayTime.value = 0.24;
 
       const delayFeedback = ctx.createGain();
-      delayFeedback.gain.value = this.spatialEnabled ? 0.34 : 0.06;
+      delayFeedback.gain.value = this.spatialEnabled ? 0.24 : 0;
+
+      const delaySendGain = ctx.createGain();
+      delaySendGain.gain.value = this.spatialEnabled ? 0.22 : 0;
 
       const initDeckNodes = (deck: AudioDeck) => {
         const gainNode = ctx.createGain();
@@ -191,11 +300,13 @@ export class SpatialAudioEngine {
       initDeckNodes(this.deckA);
       initDeckNodes(this.deckB);
 
+      // Dry bit-transparent stereo path + optional wet spatial path
       panner.connect(eq60);
-      panner.connect(delayNode);
+      panner.connect(delaySendGain);
+      delaySendGain.connect(delayNode);
       delayNode.connect(delayFeedback);
       delayFeedback.connect(delayNode);
-      delayFeedback.connect(eq60);
+      delayNode.connect(eq60);
 
       eq60.connect(eq230);
       eq230.connect(eq910);
@@ -215,8 +326,9 @@ export class SpatialAudioEngine {
       this.eq910 = eq910;
       this.eq3600 = eq3600;
       this.eq14000 = eq14000;
-      this.delayNode = delayNode;
       this.delayFeedback = delayFeedback;
+      this.delaySendGain = delaySendGain;
+
       this.computeBandBins(
         ctx.sampleRate,
         analyser.fftSize,
@@ -265,52 +377,157 @@ export class SpatialAudioEngine {
   ): HTMLAudioElement {
     if (!deck.audioEl) {
       const audio = new Audio();
-      // CRITICAL CORS RULE: crossOrigin set BEFORE src
+      // CRITICAL CORS RULE: Set crossOrigin BEFORE src once on persistent element
       audio.crossOrigin = 'anonymous';
       audio.preload = 'auto';
       audio.loop = false;
 
+      // Associate exactly one MediaElementAudioSourceNode per HTMLAudioElement lifetime
       const mediaSource = ctx.createMediaElementSource(audio);
       if (deck.gainNode) {
         mediaSource.connect(deck.gainNode);
       } else if (this.panner) {
         mediaSource.connect(this.panner);
       }
+      deck.mediaSource = mediaSource;
 
-      audio.addEventListener('loadedmetadata', () => {
+      const isActive = () =>
+        this.activeDeckId === deck.id && Boolean(deck.currentMediaUrl);
+
+      audio.addEventListener('loadstart', () => {
+        if (!isActive()) return;
+        this.bufferedPct = 0;
+        this.setState('loading-metadata');
+      });
+
+      audio.addEventListener('durationchange', () => {
+        if (!isActive()) return;
+        this.updateBufferedMetrics(deck);
         if (
-          this.activeDeckId === deck.id &&
-          deck.currentMediaUrl &&
           Number.isFinite(audio.duration) &&
           audio.duration > 1 &&
           this.onDurationCb
         ) {
           this.onDurationCb(audio.duration, deck.track?.id);
         }
+        this.emitSnapshot();
+      });
+
+      audio.addEventListener('loadedmetadata', () => {
+        if (!isActive()) return;
+        this.updateBufferedMetrics(deck);
+        if (
+          Number.isFinite(audio.duration) &&
+          audio.duration > 1 &&
+          this.onDurationCb
+        ) {
+          this.onDurationCb(audio.duration, deck.track?.id);
+        }
+        if (
+          deck.pendingSeekSec !== null &&
+          Number.isFinite(audio.duration) &&
+          audio.duration > 0
+        ) {
+          const target = Math.max(0, Math.min(deck.pendingSeekSec, audio.duration));
+          deck.pendingSeekSec = null;
+          audio.currentTime = target;
+        }
+        this.emitSnapshot();
+      });
+
+      audio.addEventListener('loadeddata', () => {
+        if (!isActive()) return;
+        this.updateBufferedMetrics(deck);
+        this.emitSnapshot();
+      });
+
+      audio.addEventListener('canplay', () => {
+        if (!isActive()) return;
+        this.updateBufferedMetrics(deck);
+        if (this.playbackState === 'loading-metadata' && deck.userPaused) {
+          this.setState('paused');
+        } else {
+          this.emitSnapshot();
+        }
+      });
+
+      audio.addEventListener('progress', () => {
+        if (!isActive()) return;
+        this.updateBufferedMetrics(deck);
+        this.emitSnapshot();
+      });
+
+      audio.addEventListener('waiting', () => {
+        if (!isActive() || deck.userPaused) return;
+        this.setState('buffering');
+      });
+
+      audio.addEventListener('stalled', () => {
+        if (!isActive() || deck.userPaused) return;
+        this.setState('buffering');
+      });
+
+      audio.addEventListener('seeking', () => {
+        if (!isActive()) return;
+        this.setState('seeking');
+      });
+
+      audio.addEventListener('seeked', () => {
+        if (!isActive()) return;
+        this.updateBufferedMetrics(deck);
+        if (audio.paused || deck.userPaused) {
+          this.setState('paused');
+        } else {
+          this.setState('playing');
+        }
+      });
+
+      audio.addEventListener('playing', () => {
+        if (!isActive()) return;
+        deck.userPaused = false;
+        this.updateBufferedMetrics(deck);
+        this.setState('playing');
+        this.startSpatialOrbit();
+      });
+
+      audio.addEventListener('pause', () => {
+        if (!isActive()) return;
+        if (!audio.ended && this.playbackState !== 'seeking') {
+          this.clearOrbitRaf();
+          this.setState('paused');
+        }
+      });
+
+      audio.addEventListener('timeupdate', () => {
+        if (!isActive()) return;
+        this.updateBufferedMetrics(deck);
+        this.emitSnapshot();
       });
 
       audio.addEventListener('ended', () => {
-        if (this.isPlaying && this.activeDeckId === deck.id && this.onEndedCb) {
+        if (!isActive()) return;
+        this.clearOrbitRaf();
+        this.setState('ended');
+        if (this.onEndedCb) {
           this.onEndedCb();
         }
       });
 
       audio.addEventListener('error', () => {
-        if (!deck.currentMediaUrl || !this.isPlaying || this.activeDeckId !== deck.id) {
-          return;
-        }
+        if (!isActive()) return;
         const failedUrl = deck.currentMediaUrl;
         const failedTrack = deck.track;
-        if (
-          failedTrack?.previewUrl &&
-          failedTrack.previewUrl !== failedUrl
-        ) {
+        if (failedTrack?.previewUrl && failedTrack.previewUrl !== failedUrl) {
           this.onPreviewFallbackCb?.(failedTrack);
-          this.playDeckUrl(deck, failedTrack, failedTrack.previewUrl, false);
+          this.assignAndPlayDeck(deck, failedTrack, failedTrack.previewUrl, false);
           return;
         }
-        this.stop();
-        this.onPlaybackErrorCb?.(failedTrack);
+        this.clearOrbitRaf();
+        const reason =
+          audio.error?.message ||
+          'Audio stream failed to load or lacked CORS/Range access.';
+        this.setState('error', reason);
+        this.onPlaybackErrorCb?.(failedTrack, reason);
       });
 
       deck.audioEl = audio;
@@ -318,47 +535,51 @@ export class SpatialAudioEngine {
     return deck.audioEl;
   }
 
-  /**
-   * Call synchronously inside a click handler before async stream resolution
-   * so the AudioContext stays unlocked under browser autoplay policies.
-   */
   public prepareOnUserGesture(): void {
     this.ensureContext();
   }
 
-  public start(track: Track): boolean {
+  public notifyResolvingSource(trackId: string | null): void {
+    const deck = this.getActiveDeck();
+    if (deck.track && deck.track.id === trackId) return;
+    this.setState('resolving-source');
+  }
+
+  /**
+   * Loads and starts playing a newly selected track from `startAtSec` (default 0).
+   * Should ONLY be called when switching tracks or loading a restored session track.
+   */
+  public loadTrack(track: Track, startAtSec = 0, autoPlay = true): boolean {
     const url = track.audioUrl?.trim();
     if (!url) {
-      this.stop();
-      this.onPlaybackErrorCb?.(track);
+      this.setState('error', 'No playable audio source URL.');
+      this.onPlaybackErrorCb?.(track, 'No playable audio source URL.');
       return false;
     }
 
     const isBlob = url.startsWith('blob:');
     if (!isBlob && typeof navigator !== 'undefined' && navigator.onLine === false) {
-      this.stop();
-      this.onPlaybackErrorCb?.(track);
+      this.setState('error', 'You appear to be offline.');
+      this.onPlaybackErrorCb?.(track, 'You appear to be offline.');
       return false;
     }
 
     const ctx = this.ensureContext();
     if (!ctx) return false;
 
-    this.isPlaying = true;
-
     const standby = this.getStandbyDeck();
     if (standby.preloadedUrl === url) {
       const previous = this.getActiveDeck();
-      this.stopDeck(previous);
+      this.clearDeck(previous);
       this.activeDeckId = standby.id;
     } else {
-      this.stopDeck(standby);
+      this.clearDeck(standby);
     }
 
     const deck = this.getActiveDeck();
     const reusePreloaded = deck.preloadedUrl === url;
     if (!reusePreloaded) {
-      this.stopDeck(deck);
+      this.clearDeck(deck);
     } else {
       this.clearDeckTimers(deck);
     }
@@ -369,9 +590,106 @@ export class SpatialAudioEngine {
       deck.gainNode.gain.setValueAtTime(1.0, now);
     }
 
-    this.playDeckUrl(deck, track, url, reusePreloaded);
+    deck.pendingSeekSec = startAtSec > 0 ? startAtSec : null;
+    deck.userPaused = !autoPlay;
+    this.bufferedPct = 0;
+    this.assignAndPlayDeck(deck, track, url, reusePreloaded, autoPlay);
+    return true;
+  }
+
+  /**
+   * Backward-compatible alias that routes to loadTrack(track).
+   */
+  public start(track: Track): boolean {
+    return this.loadTrack(track, 0, true);
+  }
+
+  /**
+   * Pauses playback while keeping the active HTMLAudioElement, source URL,
+   * AudioContext graph, and exact playhead position completely intact.
+   */
+  public pause(): void {
+    const deck = this.getActiveDeck();
+    deck.userPaused = true;
+    if (deck.audioEl && !deck.audioEl.paused) {
+      deck.audioEl.pause();
+    } else {
+      this.setState('paused');
+    }
+    this.clearOrbitRaf();
+
+    if (this.panner && this.ctx) {
+      this.panner.pan.setTargetAtTime(0, this.ctx.currentTime, 0.12);
+    }
+  }
+
+  /**
+   * Resumes playback on the exact same HTMLAudioElement and source at its saved currentTime.
+   * Returns false only if no track source is currently loaded in the deck.
+   */
+  public resume(expectedTrackId?: string): boolean {
+    const deck = this.getActiveDeck();
+    if (
+      !deck.audioEl ||
+      !deck.currentMediaUrl ||
+      (expectedTrackId && deck.track?.id !== expectedTrackId)
+    ) {
+      return false;
+    }
+
+    const ctx = this.ensureContext();
+    if (!ctx) return false;
+
+    deck.userPaused = false;
+    const sessionId = deck.sessionId;
+    const playPromise = deck.audioEl.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((err: unknown) => {
+        if (deck.sessionId !== sessionId || deck.userPaused) return;
+        const name = err instanceof Error ? err.name : '';
+        if (name === 'AbortError') return;
+        const reason =
+          err instanceof Error ? err.message : 'Playback blocked by browser.';
+        this.setState('error', reason);
+        this.onPlaybackErrorCb?.(deck.track, reason);
+      });
+    }
     this.startSpatialOrbit();
     return true;
+  }
+
+  /**
+   * Explicitly restarts the active ended track from 0:00.
+   */
+  public replayCurrentTrack(): boolean {
+    const deck = this.getActiveDeck();
+    if (!deck.audioEl || !deck.currentMediaUrl) return false;
+    const ctx = this.ensureContext();
+    if (!ctx) return false;
+
+    deck.userPaused = false;
+    deck.audioEl.currentTime = 0;
+    return this.resume(deck.track?.id);
+  }
+
+  /**
+   * Seeks to `seconds` on the loaded track without resetting or recreating the element.
+   * Preserves playing/paused intent; stores pendingSeekSec if metadata is not yet ready.
+   */
+  public seek(seconds: number): void {
+    const deck = this.getActiveDeck();
+    if (!deck.audioEl || !deck.currentMediaUrl) return;
+    const audio = deck.audioEl;
+
+    if (!Number.isFinite(audio.duration) || audio.readyState < 1) {
+      deck.pendingSeekSec = Math.max(0, seconds);
+      return;
+    }
+
+    const clamped = Math.max(0, Math.min(seconds, audio.duration));
+    deck.pendingSeekSec = null;
+    audio.currentTime = clamped;
+    this.emitSnapshot();
   }
 
   public preloadNext(track: Track): void {
@@ -390,19 +708,16 @@ export class SpatialAudioEngine {
     const standby = this.getStandbyDeck();
     if (standby.fadeStopTimer !== null || standby.preloadedUrl === url) return;
 
-    this.stopDeck(standby);
+    this.clearDeck(standby);
     const audio = this.ensureDeckAudioElement(ctx, standby);
-    // CRITICAL CORS RULE: Set crossOrigin="anonymous" BEFORE assigning audio.src
+    // CRITICAL CORS RULE: crossOrigin="anonymous" BEFORE src; metadata preload avoids downloading many full songs
+    audio.preload = 'metadata';
     audio.crossOrigin = 'anonymous';
     audio.src = url;
     standby.preloadedUrl = url;
-    audio.load();
+    standby.preloadedTrack = track;
   }
 
-  /**
-   * Smoothly ramps down outgoing deck's GainNode over `crossfadeSec` while
-   * fading in the incoming deck's GainNode with the next queue track.
-   */
   public crossfadeTo(nextTrack: Track, crossfadeSec = 3.0): boolean {
     const url = nextTrack.audioUrl?.trim();
     if (!url) return false;
@@ -417,7 +732,6 @@ export class SpatialAudioEngine {
     const ctx = this.ensureContext();
     if (!ctx) return false;
 
-    this.isPlaying = true;
     const outgoing = this.getActiveDeck();
     const incoming = this.getStandbyDeck();
     const now = ctx.currentTime;
@@ -437,14 +751,14 @@ export class SpatialAudioEngine {
     const outgoingSession = outgoing.sessionId;
     outgoing.fadeStopTimer = window.setTimeout(() => {
       if (outgoing.sessionId === outgoingSession) {
-        this.stopDeck(outgoing);
+        this.clearDeck(outgoing);
       }
     }, crossfadeSec * 1000 + 80);
 
     this.activeDeckId = incoming.id;
     const preloadedMatches = incoming.preloadedUrl === url;
     if (!preloadedMatches) {
-      this.stopDeck(incoming);
+      this.clearDeck(incoming);
     } else {
       this.clearDeckTimers(incoming);
     }
@@ -455,16 +769,18 @@ export class SpatialAudioEngine {
       incoming.gainNode.gain.linearRampToValueAtTime(1.0, now + crossfadeSec);
     }
 
-    this.playDeckUrl(incoming, nextTrack, url, preloadedMatches);
-    this.startSpatialOrbit();
+    incoming.userPaused = false;
+    incoming.pendingSeekSec = null;
+    this.assignAndPlayDeck(incoming, nextTrack, url, preloadedMatches, true);
     return true;
   }
 
-  private playDeckUrl(
+  private assignAndPlayDeck(
     deck: AudioDeck,
     track: Track,
     url: string,
-    reusePreloaded: boolean
+    reusePreloaded: boolean,
+    autoPlay = true
   ): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -477,91 +793,62 @@ export class SpatialAudioEngine {
     deck.currentMediaUrl = url;
 
     if (!reusePreloaded || audio.src !== url) {
-      // CRITICAL CORS RULE: Set crossOrigin="anonymous" BEFORE assigning audio.src
+      audio.preload = 'auto';
       audio.crossOrigin = 'anonymous';
       audio.src = url;
+    } else {
+      audio.preload = 'auto';
     }
     deck.preloadedUrl = null;
-    audio.currentTime = 0;
+    deck.preloadedTrack = null;
+
+    if (!reusePreloaded) {
+      audio.currentTime = 0;
+    }
+
+    this.setState(autoPlay ? 'loading-metadata' : 'paused');
+
+    if (!autoPlay) return;
 
     const playPromise = audio.play();
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch((err: unknown) => {
-        if (deck.sessionId !== sessionId || !this.isPlaying) return;
+        if (deck.sessionId !== sessionId || deck.userPaused) return;
         const name = err instanceof Error ? err.name : '';
         if (name === 'AbortError') return;
         if (track.previewUrl && track.previewUrl !== url) {
           this.onPreviewFallbackCb?.(track);
-          this.playDeckUrl(deck, track, track.previewUrl, false);
+          this.assignAndPlayDeck(deck, track, track.previewUrl, false, true);
           return;
         }
-        this.stop();
-        this.onPlaybackErrorCb?.(track);
+        const reason =
+          err instanceof Error ? err.message : 'Unable to start audio playback.';
+        this.setState('error', reason);
+        this.onPlaybackErrorCb?.(track, reason);
       });
     }
   }
 
-  public pause(): void {
-    this.isPlaying = false;
-    const deck = this.getActiveDeck();
-    if (deck.audioEl) {
-      deck.audioEl.pause();
-    }
-    this.stopDeck(this.getStandbyDeck());
-    this.clearOrbitRaf();
-
-    if (this.panner && this.ctx) {
-      this.panner.pan.setTargetAtTime(0, this.ctx.currentTime, 0.15);
-    }
-  }
-
-  public resume(track: Track): boolean {
-    const deck = this.getActiveDeck();
-    if (
-      deck.audioEl &&
-      deck.currentMediaUrl &&
-      deck.track?.id === track.id
-    ) {
-      const ctx = this.ensureContext();
-      if (!ctx) return false;
-      this.isPlaying = true;
-      const playPromise = deck.audioEl.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        const sessionId = deck.sessionId;
-        playPromise.catch((err: unknown) => {
-          if (deck.sessionId !== sessionId || !this.isPlaying) return;
-          const name = err instanceof Error ? err.name : '';
-          if (name === 'AbortError') return;
-          this.stop();
-          this.onPlaybackErrorCb?.(track);
-        });
-      }
-      this.startSpatialOrbit();
-      return true;
-    }
-    return this.start(track);
-  }
-
   public stop(): void {
-    this.isPlaying = false;
-    this.stopDeck(this.deckA);
-    this.stopDeck(this.deckB);
+    this.clearDeck(this.deckA);
+    this.clearDeck(this.deckB);
     this.clearOrbitRaf();
+    this.bufferedPct = 0;
 
     if (this.panner && this.ctx) {
       this.panner.pan.setTargetAtTime(0, this.ctx.currentTime, 0.15);
     }
+    this.setState('idle');
   }
 
-  private stopDeck(deck: AudioDeck): void {
+  private clearDeck(deck: AudioDeck): void {
     deck.sessionId += 1;
     deck.preloadedUrl = null;
+    deck.preloadedTrack = null;
+    deck.pendingSeekSec = null;
+    deck.userPaused = false;
     deck.track = null;
     this.clearDeckTimers(deck);
-    this.stopDeckMedia(deck);
-  }
-
-  private stopDeckMedia(deck: AudioDeck): void {
     deck.currentMediaUrl = null;
     if (deck.audioEl) {
       deck.audioEl.pause();
@@ -576,40 +863,24 @@ export class SpatialAudioEngine {
     }
   }
 
-  public seek(seconds: number): void {
-    const deck = this.getActiveDeck();
-    if (
-      deck.audioEl &&
-      deck.currentMediaUrl &&
-      Number.isFinite(deck.audioEl.duration)
-    ) {
-      deck.audioEl.currentTime = Math.max(
-        0,
-        Math.min(seconds, deck.audioEl.duration)
-      );
-    }
-  }
-
   public setSpatialEnabled(enabled: boolean): void {
     this.spatialEnabled = enabled;
     if (!this.ctx) return;
 
+    const now = this.ctx.currentTime;
+    if (this.delaySendGain) {
+      this.delaySendGain.gain.setTargetAtTime(enabled ? 0.22 : 0, now, 0.12);
+    }
     if (this.delayFeedback) {
-      this.delayFeedback.gain.setTargetAtTime(
-        enabled ? 0.34 : 0.06,
-        this.ctx.currentTime,
-        0.15
-      );
+      this.delayFeedback.gain.setTargetAtTime(enabled ? 0.24 : 0, now, 0.12);
     }
-    if (this.delayNode) {
-      this.delayNode.delayTime.setTargetAtTime(
-        enabled ? 0.29 : 0.12,
-        this.ctx.currentTime,
-        0.15
-      );
-    }
-    if (!enabled && this.panner) {
-      this.panner.pan.setTargetAtTime(0, this.ctx.currentTime, 0.15);
+    if (!enabled) {
+      this.clearOrbitRaf();
+      if (this.panner) {
+        this.panner.pan.setTargetAtTime(0, now, 0.12);
+      }
+    } else if (this.playbackState === 'playing') {
+      this.startSpatialOrbit();
     }
   }
 
@@ -617,20 +888,20 @@ export class SpatialAudioEngine {
     this.isMuted = muted;
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(
-        muted ? 0 : this.volume,
+        this.computeTargetMasterGain(),
         this.ctx.currentTime,
-        0.08
+        0.06
       );
     }
   }
 
   public setVolume(nextVolume: number): void {
     this.volume = Math.max(0, Math.min(1, nextVolume));
-    if (this.masterGain && this.ctx && !this.isMuted) {
+    if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(
-        this.volume,
+        this.computeTargetMasterGain(),
         this.ctx.currentTime,
-        0.08
+        0.06
       );
     }
   }
@@ -644,6 +915,8 @@ export class SpatialAudioEngine {
       presence3k6: clampDb(next.presence3k6),
       brilliance14k: clampDb(next.brilliance14k),
     };
+    this.eqHeadroomScale = this.computeEqHeadroomScale(this.eqSettings);
+
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     this.eq60?.gain.setTargetAtTime(this.eqSettings.subBass60, now, 0.05);
@@ -651,6 +924,26 @@ export class SpatialAudioEngine {
     this.eq910?.gain.setTargetAtTime(this.eqSettings.mid910, now, 0.05);
     this.eq3600?.gain.setTargetAtTime(this.eqSettings.presence3k6, now, 0.05);
     this.eq14000?.gain.setTargetAtTime(this.eqSettings.brilliance14k, now, 0.05);
+    if (this.masterGain) {
+      this.masterGain.gain.setTargetAtTime(
+        this.computeTargetMasterGain(),
+        now,
+        0.05
+      );
+    }
+  }
+
+  public getPlaybackState(): PlaybackState {
+    return this.playbackState;
+  }
+
+  public getBufferedPct(): number {
+    return this.bufferedPct;
+  }
+
+  public isLoadedForTrack(trackId: string): boolean {
+    const deck = this.getActiveDeck();
+    return Boolean(deck.audioEl && deck.currentMediaUrl && deck.track?.id === trackId);
   }
 
   public getPlaybackTimeSec(): number | null {
@@ -658,7 +951,6 @@ export class SpatialAudioEngine {
     if (
       deck.audioEl &&
       deck.currentMediaUrl &&
-      !deck.audioEl.paused &&
       Number.isFinite(deck.audioEl.currentTime)
     ) {
       return deck.audioEl.currentTime;
@@ -676,7 +968,9 @@ export class SpatialAudioEngine {
     this.onDurationCb = cb;
   }
 
-  public setOnPlaybackError(cb: ((track: Track | null) => void) | null): void {
+  public setOnPlaybackError(
+    cb: ((track: Track | null, reason?: string) => void) | null
+  ): void {
     this.onPlaybackErrorCb = cb;
   }
 
@@ -684,15 +978,18 @@ export class SpatialAudioEngine {
     this.onPreviewFallbackCb = cb;
   }
 
-  /**
-   * Refreshes and returns the shared Uint8Array FFT bin buffer (zero allocations).
-   */
+  public setOnStateChange(cb: ((snapshot: PlaybackSnapshot) => void) | null): void {
+    this.onStateChangeCb = cb;
+  }
+
   public getByteFrequencyData(): Uint8Array<ArrayBuffer> {
+    const activelyAudible =
+      this.playbackState === 'playing' || this.playbackState === 'seeking';
     if (
       this.analyser &&
       this.ctx &&
       this.ctx.state === 'running' &&
-      this.isPlaying &&
+      activelyAudible &&
       !this.isMuted
     ) {
       this.analyser.getByteFrequencyData(this.dataArray);
@@ -702,9 +999,6 @@ export class SpatialAudioEngine {
     return this.dataArray;
   }
 
-  /**
-   * Zero-allocation frequency band extraction from the stereo AnalyserNode.
-   */
   public getFrequencyBands(): FrequencyBands {
     const data = this.getByteFrequencyData();
     const len = data.length;
@@ -713,7 +1007,7 @@ export class SpatialAudioEngine {
       !this.analyser ||
       !this.ctx ||
       this.ctx.state !== 'running' ||
-      !this.isPlaying ||
+      this.playbackState !== 'playing' ||
       this.isMuted
     ) {
       this.bands.bass = 0;
@@ -772,9 +1066,10 @@ export class SpatialAudioEngine {
 
   private startSpatialOrbit(): void {
     this.clearOrbitRaf();
+    if (!this.spatialEnabled) return;
     const updateOrbit = () => {
-      if (!this.isPlaying) return;
-      if (this.ctx && this.panner && this.spatialEnabled) {
+      if (this.playbackState !== 'playing' || !this.spatialEnabled) return;
+      if (this.ctx && this.panner) {
         const azimuth = Math.sin(this.ctx.currentTime * 0.85) * 0.68;
         this.panner.pan.setTargetAtTime(azimuth, this.ctx.currentTime, 0.06);
       }

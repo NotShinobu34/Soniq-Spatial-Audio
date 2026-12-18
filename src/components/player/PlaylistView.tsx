@@ -153,11 +153,20 @@ export function PlaylistView({
   const filteredLibraryPlaylists = useMemo(() => {
     return playlists.filter((pl) => {
       if (libraryFilter === 'all') return true;
-      if (libraryFilter === 'lossless') return pl.isLossless;
+      if (libraryFilter === 'local-lossless') {
+        return (
+          pl.isLossless ||
+          pl.trackIds.some((id) =>
+            localTracks.some(
+              (lt) => lt.id === id && lt.qualityKind === 'lossless-local'
+            )
+          )
+        );
+      }
       if (libraryFilter === 'ai-mixes') return pl.isAiMix;
       return pl.category === 'playlists' || !pl.isAiMix;
     });
-  }, [libraryFilter, playlists]);
+  }, [libraryFilter, localTracks, playlists]);
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -522,7 +531,7 @@ export function PlaylistView({
               >
                 <span>{playlist.trackIds.length} tracks</span>
                 <span style={{ color: 'var(--accent-emerald-text)' }}>
-                  24-BIT FLAC
+                  {playlist.isCustom ? 'CUSTOM' : playlist.isAiMix ? 'AI MIX' : 'OPEN AUDIO'}
                 </span>
               </div>
             </button>
@@ -579,8 +588,8 @@ export function PlaylistView({
                 {playlistId === 'liked-songs'
                   ? 'Personal Vault'
                   : activePlaylist?.isAiMix
-                  ? 'AI Curated Mix · 24-Bit Lossless'
-                  : '24-Bit Lossless Playlist'}
+                  ? 'AI Curated Mix · Open Audio'
+                  : 'Open Audio Playlist'}
               </span>
             </div>
 

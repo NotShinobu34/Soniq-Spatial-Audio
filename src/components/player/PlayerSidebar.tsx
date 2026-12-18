@@ -44,7 +44,7 @@ interface PlayerSidebarProps {
 const FILTER_PILLS: { id: LibraryFilter; label: string }[] = [
   { id: 'all', label: 'All' },
   { id: 'playlists', label: 'Playlists' },
-  { id: 'lossless', label: 'Lossless' },
+  { id: 'local-lossless', label: 'Local FLAC/WAV' },
   { id: 'ai-mixes', label: 'AI Moods' },
 ];
 
@@ -85,7 +85,7 @@ export function PlayerSidebar({
 
   const filteredPlaylists = playlists.filter((pl) => {
     if (libraryFilter === 'all') return true;
-    if (libraryFilter === 'lossless') return pl.isLossless;
+    if (libraryFilter === 'local-lossless') return pl.isLossless;
     if (libraryFilter === 'ai-mixes') return pl.isAiMix;
     return pl.category === 'playlists' || !pl.isAiMix;
   });
@@ -135,7 +135,7 @@ export function PlayerSidebar({
                     className="font-mono-tabular text-[10px] uppercase tracking-wider mt-1 truncate"
                     style={{ color: 'var(--accent-emerald-text)' }}
                   >
-                    24-Bit Studio
+                    Spatial Audio
                   </div>
                 </div>
               )}

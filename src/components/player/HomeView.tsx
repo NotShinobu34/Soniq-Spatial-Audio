@@ -75,7 +75,7 @@ export function HomeView({
           </h1>
         </div>
         <p className="text-xs sm:text-sm" style={{ color: 'var(--text-secondary)' }}>
-          24-bit lossless streams · Real-time binaural telemetry
+          Full-length Audius open audio streams &amp; local FLAC/WAV playback
         </p>
       </div>
 
@@ -333,7 +333,7 @@ export function HomeView({
           id="featured-playlists-heading"
           className="font-display font-semibold text-lg tracking-tight"
         >
-          Curated 24-Bit Playlists
+          Curated Spatial Playlists
         </h2>
 
         <div className="flex gap-4 overflow-x-auto pb-2 snap-x">

@@ -1,12 +1,13 @@
-import { useEffect, useRef, type RefObject } from 'react';
-import { Loader2, Music2 } from 'lucide-react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
+import { AlertCircle, Disc3, Loader2, Music2, RotateCw } from 'lucide-react';
 import { audioEngine } from '../../lib/audioEngine';
-import type { LyricLine, LyricsSource } from '../../types/soniq';
+import type { LyricLine, LyricsSource, LyricsStatus } from '../../types/soniq';
 
 interface KaraokeLyricsListProps {
   trackId: string;
   lyrics: LyricLine[];
   lyricsSource?: LyricsSource;
+  lyricsStatus?: LyricsStatus;
   playbackTimeRef: RefObject<number>;
   seekVersion: number;
   isPlaying: boolean;
@@ -14,14 +15,15 @@ interface KaraokeLyricsListProps {
   lyricsLoading?: boolean;
   reducedMotion: boolean;
   onSeek: (sec: number) => void;
+  onRetryLyrics?: () => void;
   compact?: boolean;
-  emptyLabel?: string;
 }
 
 export function KaraokeLyricsList({
   trackId,
   lyrics,
   lyricsSource,
+  lyricsStatus = 'idle',
   playbackTimeRef,
   seekVersion,
   isPlaying,
@@ -29,18 +31,23 @@ export function KaraokeLyricsList({
   lyricsLoading = false,
   reducedMotion,
   onSeek,
+  onRetryLyrics,
   compact = false,
-  emptyLabel = 'No synced lyrics available for this track.',
 }: KaraokeLyricsListProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
   const lineRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const prevActiveIdxRef = useRef<number>(-1);
+  const manualScrollUntilRef = useRef<number>(0);
+  const [userScrolledAway, setUserScrolledAway] = useState(false);
 
   const isSynced =
     !isPreviewClip &&
-    lyricsSource !== 'lrclib-plain' &&
-    lyricsSource !== 'clashgram-plain';
+    (lyricsSource === 'lrclib-synced' || lyricsSource === 'clashgram-synced');
 
-  // Reset cached active row index when track or lyrics change
+  const isPlain =
+    lyricsSource === 'lrclib-plain' || lyricsSource === 'clashgram-plain';
+
+  // Reset active highlight and scroll pause when track changes
   useEffect(() => {
     const prevIdx = prevActiveIdxRef.current;
     if (prevIdx >= 0 && lineRefs.current[prevIdx]) {
@@ -48,13 +55,15 @@ export function KaraokeLyricsList({
       lineRefs.current[prevIdx]?.removeAttribute('aria-current');
     }
     prevActiveIdxRef.current = -1;
+    manualScrollUntilRef.current = 0;
+    setUserScrolledAway(false);
   }, [trackId, lyrics]);
 
   // Zero-re-render requestAnimationFrame loop driving active lyric highlight & scroll
   useEffect(() => {
     if (!isSynced || lyrics.length === 0) return;
 
-    const syncActiveLine = () => {
+    const syncActiveLine = (forceScroll = false) => {
       const currentTime = isPlaying
         ? audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current
         : playbackTimeRef.current;
@@ -67,7 +76,7 @@ export function KaraokeLyricsList({
       }
 
       const prevIdx = prevActiveIdxRef.current;
-      if (nextIdx === prevIdx) return;
+      if (nextIdx === prevIdx && !forceScroll) return;
 
       if (prevIdx >= 0) {
         const prevEl = lineRefs.current[prevIdx];
@@ -82,23 +91,28 @@ export function KaraokeLyricsList({
         if (nextEl) {
           nextEl.setAttribute('data-active', 'true');
           nextEl.setAttribute('aria-current', 'true');
-          nextEl.scrollIntoView({
-            behavior: reducedMotion ? 'auto' : 'smooth',
-            block: 'center',
-          });
+          if (forceScroll || performance.now() > manualScrollUntilRef.current) {
+            nextEl.scrollIntoView({
+              behavior: reducedMotion ? 'auto' : 'smooth',
+              block: 'center',
+            });
+            if (userScrolledAway && performance.now() > manualScrollUntilRef.current) {
+              setUserScrolledAway(false);
+            }
+          }
         }
       }
 
       prevActiveIdxRef.current = nextIdx;
     };
 
-    syncActiveLine();
+    syncActiveLine(true);
 
     if (!isPlaying) return;
 
     let rafId = 0;
     const tick = () => {
-      syncActiveLine();
+      syncActiveLine(false);
       rafId = window.requestAnimationFrame(tick);
     };
     rafId = window.requestAnimationFrame(tick);
@@ -112,9 +126,18 @@ export function KaraokeLyricsList({
     reducedMotion,
     seekVersion,
     trackId,
+    userScrolledAway,
   ]);
 
-  if (lyricsLoading && lyrics.length === 0) {
+  const handleManualScroll = () => {
+    if (!isSynced || lyrics.length === 0) return;
+    manualScrollUntilRef.current = performance.now() + 4500;
+    if (!userScrolledAway) {
+      setUserScrolledAway(true);
+    }
+  };
+
+  if (lyricsLoading) {
     return (
       <div
         className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-3"
@@ -126,7 +149,55 @@ export function KaraokeLyricsList({
           aria-hidden="true"
         />
         <p className="text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
-          Matching synced lyrics…
+          Matching lyrics…
+        </p>
+      </div>
+    );
+  }
+
+  if (lyricsStatus === 'error') {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-3 px-4">
+        <AlertCircle className="size-6 text-red-400" aria-hidden="true" />
+        <p className="text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
+          Lyrics provider temporarily unavailable.
+        </p>
+        {onRetryLyrics && (
+          <button
+            type="button"
+            onClick={onRetryLyrics}
+            className="focus-ring h-9 px-4 rounded-full border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            style={{
+              backgroundColor: 'var(--bg-pill)',
+              borderColor: 'var(--border-strong)',
+            }}
+          >
+            <RotateCw className="size-3.5" aria-hidden="true" />
+            <span>Retry Lyrics</span>
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (lyricsStatus === 'instrumental' || lyricsSource === 'instrumental') {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-3 px-4">
+        <div
+          className="size-11 rounded-full flex items-center justify-center border"
+          style={{
+            backgroundColor: 'var(--bg-pill)',
+            borderColor: 'var(--border-hairline)',
+          }}
+        >
+          <Disc3
+            className="size-5"
+            style={{ color: 'var(--accent-emerald-text)' }}
+            aria-hidden="true"
+          />
+        </div>
+        <p className="text-sm sm:text-base font-medium" style={{ color: 'var(--text-secondary)' }}>
+          This track is instrumental.
         </p>
       </div>
     );
@@ -152,68 +223,125 @@ export function KaraokeLyricsList({
           className="text-sm sm:text-base font-medium max-w-xs"
           style={{ color: 'var(--text-secondary)' }}
         >
-          {emptyLabel}
+          No lyrics found for this track.
         </p>
+        {onRetryLyrics && (
+          <button
+            type="button"
+            onClick={onRetryLyrics}
+            className="focus-ring h-8 px-3 rounded-full border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+            style={{
+              backgroundColor: 'var(--bg-pill)',
+              borderColor: 'var(--border-hairline)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            <RotateCw className="size-3" aria-hidden="true" />
+            <span>Check again</span>
+          </button>
+        )}
       </div>
     );
   }
 
   return (
-    <div
-      className="flex-1 overflow-y-auto py-3 space-y-2 pr-1"
-      aria-label={
-        isSynced ? 'Synced karaoke track lyrics' : 'Full track lyrics'
-      }
-    >
-      {isPreviewClip && (
-        <div
-          className="mb-2 px-3 py-2 rounded-xl border text-xs font-medium"
-          style={{
-            backgroundColor: 'var(--bg-pill)',
-            borderColor: 'var(--border-hairline)',
-            color: 'var(--text-secondary)',
-          }}
-        >
-          Playing 30s official preview clip · Full lyrics shown below without intro offset lock.
+    <div className="flex-1 min-h-0 flex flex-col relative">
+      {userScrolledAway && isSynced && (
+        <div className="absolute bottom-3 right-3 z-20">
+          <button
+            type="button"
+            onClick={() => {
+              manualScrollUntilRef.current = 0;
+              setUserScrolledAway(false);
+              const idx = prevActiveIdxRef.current;
+              if (idx >= 0) {
+                lineRefs.current[idx]?.scrollIntoView({
+                  behavior: reducedMotion ? 'auto' : 'smooth',
+                  block: 'center',
+                });
+              }
+            }}
+            className="focus-ring h-8 px-3 rounded-full text-xs font-semibold text-white shadow-lg cursor-pointer"
+            style={{
+              backgroundColor: 'var(--accent-emerald)',
+            }}
+          >
+            Sync to current line
+          </button>
         </div>
       )}
-      {lyrics.map((line, i) => {
-        if (!isSynced) {
-          return (
-            <p
-              key={`${trackId}-plain-${i}`}
-              className={`font-display leading-relaxed px-3 py-1.5 ${
-                compact ? 'text-sm sm:text-base' : 'text-base sm:text-lg'
-              } font-medium`}
-              style={{ color: 'var(--text-primary)', opacity: 0.88 }}
-            >
-              {line.text}
-            </p>
-          );
-        }
 
-        return (
-          <button
-            key={`${trackId}-${i}-${line.time}`}
-            ref={(el) => {
-              lineRefs.current[i] = el;
+      <div
+        ref={containerRef}
+        onWheel={handleManualScroll}
+        onTouchMove={handleManualScroll}
+        className="flex-1 overflow-y-auto py-3 space-y-2 pr-1"
+        aria-label={isSynced ? 'Time-synced track lyrics' : 'Plain track lyrics'}
+      >
+        {isPreviewClip && (
+          <div
+            className="mb-2 px-3 py-2 rounded-xl border text-xs font-medium"
+            style={{
+              backgroundColor: 'var(--bg-pill)',
+              borderColor: 'var(--border-hairline)',
+              color: 'var(--text-secondary)',
             }}
-            data-active="false"
-            data-compact={compact ? 'true' : 'false'}
-            type="button"
-            onClick={() => onSeek(line.time)}
-            className="focus-ring karaoke-lyric-row w-full text-left px-4 py-2.5 rounded-2xl cursor-pointer flex items-center gap-3"
           >
-            <span
-              className={`karaoke-lyric-text font-display leading-snug font-medium ${
-                compact ? 'text-sm sm:text-base' : 'text-base sm:text-lg'
-              }`}
+            Preview clip mode · Plain lyrics view shown without intro timestamp lock.
+          </div>
+        )}
+
+        {isPlain && !isPreviewClip && (
+          <div
+            className="mb-2 px-3 py-1.5 rounded-xl border text-[11px] font-mono-tabular uppercase tracking-wider"
+            style={{
+              backgroundColor: 'var(--bg-pill)',
+              borderColor: 'var(--border-hairline)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            Plain lyrics (no synced timestamps available)
+          </div>
+        )}
+
+        {lyrics.map((line, i) => {
+          if (!isSynced) {
+            return (
+              <p
+                key={`${trackId}-plain-${i}`}
+                className={`leading-relaxed px-3 py-1.5 ${
+                  compact ? 'text-sm sm:text-base' : 'text-base sm:text-lg'
+                } font-medium`}
+                style={{ color: 'var(--text-primary)', opacity: 0.88 }}
+              >
+                {line.text}
+              </p>
+            );
+          }
+
+          return (
+            <button
+              key={`${trackId}-${i}-${line.time}`}
+              ref={(el) => {
+                lineRefs.current[i] = el;
+              }}
+              data-active="false"
+              data-compact={compact ? 'true' : 'false'}
+              type="button"
+              onClick={() => onSeek(line.time)}
+              className="focus-ring karaoke-lyric-row w-full text-left px-4 py-2.5 rounded-2xl cursor-pointer flex items-center gap-3"
             >
-              {line.text}
-            </span>
-          </button>
-        );
-      })}
+              <span
+                className={`karaoke-lyric-text leading-snug font-medium ${
+                  compact ? 'text-sm sm:text-base' : 'text-base sm:text-lg'
+                }`}
+              >
+                {line.text}
+              </span>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }
