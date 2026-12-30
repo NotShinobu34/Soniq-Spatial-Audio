@@ -14,7 +14,10 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   audioEngine,
   DEFAULT_EQ_SETTINGS,
+  DEFAULT_SPATIAL_POSITION,
+  type AudioPresetId,
   type EqSettings,
+  type SpatialPosition,
 } from './lib/audioEngine';
 import {
   extractDominantAccent,
@@ -40,6 +43,7 @@ import { SandboxChapter } from './components/chapters/SandboxChapter';
 import { WebPlayerShell } from './components/player/WebPlayerShell';
 import { YouTubeMiniViewport } from './components/player/YouTubeMiniViewport';
 import { Navbar } from './components/ui/Navbar';
+import { SpatialWaveform } from './components/ui/SpatialWaveform';
 import { PLAYLISTS, TRACKS } from './data/tracks';
 import { useDocumentVisible } from './hooks/useDocumentVisible';
 import { useReducedMotion } from './hooks/useReducedMotion';
@@ -399,6 +403,11 @@ export default function App() {
   const [isMuted, setIsMuted] = useState(
     () => initialPlayerState.volume === 0
   );
+  const [demoMode, setDemoMode] = useState<'off' | 'playing' | 'paused'>('off');
+  const [activePreset, setActivePreset] = useState<AudioPresetId | null>(null);
+  const [spatialPos, setSpatialPos] = useState<SpatialPosition>({
+    ...DEFAULT_SPATIAL_POSITION,
+  });
   const [activeChapter, setActiveChapter] = useState(0);
 
   const mainRef = useRef<HTMLDivElement>(null);
@@ -933,12 +942,15 @@ export default function App() {
 
       if (track.provider === 'ytmusic') {
         playRequestIdRef.current += 1;
+        audioEngine.stopDemoSynth(false);
+        setDemoMode('off');
         audioEngine.pause();
         youtubePlayerBridge.setVolume(isMuted ? 0 : volume);
         void youtubePlayerBridge.loadTrack(track, startAtSec, autoPlay);
         return;
       }
 
+      setDemoMode('off');
       youtubePlayerBridge.stop();
       audioEngine.prepareOnUserGesture();
 
@@ -1362,7 +1374,70 @@ export default function App() {
     [activeTrack, getNextTrackInQueue, isPlaying, loadTrack]
   );
 
+  const handleStopPlayback = useCallback(() => {
+    playRequestIdRef.current += 1;
+    audioEngine.stopDemoSynth(false);
+    setDemoMode('off');
+    youtubePlayerBridge.stop();
+    audioEngine.stop();
+    playbackTimeRef.current = 0;
+    bufferedPctRef.current = 0;
+    setPlaybackState('idle');
+    setSeekVersion((v) => v + 1);
+  }, []);
+
+  const handleToggleDemoSynth = useCallback(() => {
+    if (demoMode === 'playing') {
+      audioEngine.pauseDemoSynth();
+      setDemoMode('paused');
+    } else {
+      const startAt =
+        demoMode === 'paused' ? audioEngine.getDemoSynthTimeSec() : 0;
+      const started = audioEngine.startDemoSynth(startAt);
+      if (started) {
+        setDemoMode('playing');
+      }
+    }
+  }, [demoMode]);
+
+  const handleUnifiedPlayPause = useCallback(() => {
+    if (demoMode !== 'off') {
+      handleToggleDemoSynth();
+      return;
+    }
+    if (!activeTrack && !canPlay) {
+      handleToggleDemoSynth();
+      return;
+    }
+    handleTogglePlay();
+  }, [activeTrack, canPlay, demoMode, handleToggleDemoSynth, handleTogglePlay]);
+
+  const handleSelectPreset = useCallback((presetId: AudioPresetId) => {
+    const preset = audioEngine.applyPreset(presetId);
+    setActivePreset(presetId);
+    setSpatialPos({ ...preset.position });
+    setEq({ ...preset.eq });
+    setSpatialEnabled(preset.spatialEnabled);
+    if (!preset.spatialEnabled) {
+      audioEngine.setSpatialAutoOrbit(false);
+    }
+  }, []);
+
+  const handleChangeSpatialPos = useCallback((next: SpatialPosition) => {
+    setSpatialPos(next);
+    setActivePreset(null);
+    audioEngine.setSpatialPosition(next);
+  }, []);
+
+  const handleResetSpatialPos = useCallback(() => {
+    const reset = { ...DEFAULT_SPATIAL_POSITION };
+    setSpatialPos(reset);
+    audioEngine.setSpatialAutoOrbit(false);
+    audioEngine.setSpatialPosition(reset);
+  }, []);
+
   const handleToggleSpatial = useCallback(() => {
+    setActivePreset(null);
     setSpatialEnabled((prev) => !prev);
   }, []);
 
@@ -1419,6 +1494,19 @@ export default function App() {
       setSeekVersion((v) => v + 1);
     },
     [activeTrack, loadTrack]
+  );
+
+  const handleUnifiedScrub = useCallback(
+    (sec: number) => {
+      if (demoMode !== 'off') {
+        audioEngine.seekDemoSynth(sec);
+        playbackTimeRef.current = sec;
+        setSeekVersion((v) => v + 1);
+        return;
+      }
+      handleScrub(sec);
+    },
+    [demoMode, handleScrub]
   );
 
   // Global keyboard shortcuts respecting inputs and sliders
@@ -1620,27 +1708,49 @@ export default function App() {
 
   // Zero Autoplay Rule: opening Web Player never auto-starts audio
   const handleOpenWebPlayer = useCallback(() => {
+    if (demoMode !== 'off') {
+      audioEngine.stopDemoSynth(false);
+      setDemoMode('off');
+    }
     setAppMode('player');
     setStageMode(false);
-  }, []);
+  }, [demoMode]);
 
   const handleBackToShowcase = useCallback(() => {
     setStageMode(false);
     setAppMode('showcase');
   }, []);
 
-  const shouldRender3D = appMode === 'showcase' || stageMode;
+  // Reserve heavy WebGL 3D vinyl scene exclusively for Web Player Stage Mode
+  // (keeps Hero and Sound Engine lightweight with zero giant sphere or orbital rings)
+  const shouldRender3D = stageMode;
+  const isDemoActive = demoMode !== 'off';
+  const isDemoPlaying = demoMode === 'playing';
+  const visualIsPlaying = isPlaying || isDemoPlaying;
 
   return (
-    <div className="relative min-h-[100dvh] selection:bg-emerald-500/30">
-      <a
-        href={appMode === 'player' ? '#player-main-scroll' : '#chapter-hero'}
-        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:px-4 focus:py-2.5 focus:rounded-full focus:text-xs focus:font-semibold focus:text-white focus:bg-emerald-600 focus:shadow-lg"
-      >
-        Skip to main content
-      </a>
+    <>
+      {/* Root-Level Full-Viewport Scroll-Driven Exploded Spatial Waveform (Showcase Only) */}
+      {appMode === 'showcase' && (
+        <SpatialWaveform
+          theme={theme}
+          isPlaying={visualIsPlaying}
+          isMuted={isMuted}
+          spatialEnabled={spatialEnabled}
+          reducedMotion={reducedMotion}
+          lockSectionId="chapter-engine"
+        />
+      )}
 
-      {/* Lazy-Loaded 3D WebGL Stage (only mounted for Showcase or explicit 3D Stage Mode) */}
+      <div className="relative z-10 min-h-[100dvh] selection:bg-emerald-500/30">
+        <a
+          href={appMode === 'player' ? '#player-main-scroll' : '#chapter-hero'}
+          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:px-4 focus:py-2.5 focus:rounded-full focus:text-xs focus:font-semibold focus:text-white focus:bg-emerald-600 focus:shadow-lg"
+        >
+          Skip to main content
+        </a>
+
+        {/* Lazy-Loaded 3D WebGL Stage (only mounted for Web Player 3D Stage Mode) */}
       {shouldRender3D && (
         <Suspense fallback={null}>
           <LazySceneCanvas
@@ -1648,7 +1758,7 @@ export default function App() {
             appMode={appMode}
             stageMode={stageMode}
             scrollStateRef={scrollStateRef}
-            isPlaying={isPlaying}
+            isPlaying={visualIsPlaying}
             bpm={activeTrack?.bpm ?? 88}
             spatialEnabled={spatialEnabled}
             dynamicPrimaryHex={dynamicAccent.primaryHex}
@@ -1663,6 +1773,7 @@ export default function App() {
         {appMode === 'showcase' ? (
           <motion.div
             key="showcase"
+            className="relative z-10 overflow-x-clip"
             initial={reducedMotion ? false : { opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={reducedMotion ? undefined : { opacity: 0 }}
@@ -1673,37 +1784,70 @@ export default function App() {
               onToggleTheme={handleToggleTheme}
               onNavigate={navigateToSection}
               onOpenWebPlayer={handleOpenWebPlayer}
-              isPlaying={isPlaying}
+              isPlaying={visualIsPlaying}
               activeChapter={activeChapter}
               scrollProgressRef={scrollProgressRef}
             />
 
-            <main ref={mainRef} className="relative z-10">
+            <main ref={mainRef} className="relative z-10 overflow-x-clip">
               <HeroChapter
+                theme={theme}
+                activeTrack={activeTrack}
+                hasMultipleTracks={playableTracks.length > 1}
+                isPlaying={isPlaying}
+                isDemoActive={isDemoActive}
+                isDemoPlaying={isDemoPlaying}
+                playbackTimeRef={playbackTimeRef}
+                seekVersion={seekVersion}
+                volume={volume}
+                isMuted={isMuted}
+                spatialEnabled={spatialEnabled}
+                activePreset={activePreset}
+                onPlayPause={handleUnifiedPlayPause}
+                onStepTrack={handleStepTrack}
+                onScrub={handleUnifiedScrub}
+                onChangeVolume={handleChangeVolume}
+                onToggleMute={handleToggleMute}
+                onSelectPreset={handleSelectPreset}
                 onOpenWebPlayer={handleOpenWebPlayer}
                 onExploreEngine={() => navigateToSection('chapter-engine')}
                 reducedMotion={reducedMotion}
               />
 
-              <EngineChapter reducedMotion={reducedMotion} />
+              <EngineChapter
+                isPlaying={isPlaying}
+                isDemoPlaying={isDemoPlaying}
+                isMuted={isMuted}
+                reducedMotion={reducedMotion}
+              />
 
               <SandboxChapter
                 tracks={orderedShowcaseTracks}
                 activeTrack={activeTrack}
                 canPlay={canPlay}
                 isPlaying={isPlaying}
+                demoMode={demoMode}
+                activePreset={activePreset}
+                spatialPos={spatialPos}
                 playbackTimeRef={playbackTimeRef}
                 seekVersion={seekVersion}
                 spatialEnabled={spatialEnabled}
                 isMuted={isMuted}
+                volume={volume}
                 selectedMoodId={selectedMoodId}
                 onSelectTrack={(id, autoplay) =>
                   handleSelectTrack(id, autoplay)
                 }
                 onTogglePlay={handleTogglePlay}
+                onToggleDemoSynth={handleToggleDemoSynth}
+                onStopPlayback={handleStopPlayback}
                 onStepTrack={handleStepTrack}
                 onScrub={handleScrub}
                 onToggleSpatial={handleToggleSpatial}
+                onSelectPreset={handleSelectPreset}
+                onChangeSpatialPos={handleChangeSpatialPos}
+                onResetSpatialPos={handleResetSpatialPos}
+                onChangeVolume={handleChangeVolume}
                 onToggleMute={handleToggleMute}
                 onSelectMood={handleSelectMood}
                 reducedMotion={reducedMotion}
@@ -1793,6 +1937,7 @@ export default function App() {
         activeTrack={activeTrack}
         visible={appMode === 'player' || activeTrack?.provider === 'ytmusic'}
       />
-    </div>
+      </div>
+    </>
   );
 }

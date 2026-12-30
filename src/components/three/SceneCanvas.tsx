@@ -120,7 +120,11 @@ export function SceneCanvas({
   const webglSupported = useMemo(() => detectWebGL(), []);
   const emeraldLightRef = useRef<THREE.PointLight>(null);
   const violetLightRef = useRef<THREE.PointLight>(null);
-  const [transmissionSamples, setTransmissionSamples] = useState<2 | 4>(4);
+  const isMobileViewport =
+    typeof window !== 'undefined' && window.innerWidth < 768;
+  const [transmissionSamples, setTransmissionSamples] = useState<2 | 4>(
+    isMobileViewport ? 2 : 4
+  );
   const isLight = theme === 'light';
   const backdropOpacity = appMode === 'showcase' ? 1 : stageMode ? 0.85 : 0.18;
 
@@ -160,7 +164,7 @@ export function SceneCanvas({
         />
 
         <Canvas
-          dpr={[1, 1.5]}
+          dpr={isMobileViewport ? [1, 1.25] : [1, 1.5]}
           frameloop={isVisible ? 'always' : 'never'}
           camera={{ position: [0, 0.12, 6.1], fov: 42, near: 0.1, far: 100 }}
           gl={{
@@ -226,6 +230,13 @@ export function SceneCanvas({
                 color="#10b981"
                 scale={[6, 6, 1]}
                 position={[-5, 2, 2]}
+              />
+              <Lightformer
+                form="ring"
+                intensity={isLight ? 1.5 : 2.1}
+                color="#06b6d4"
+                scale={[7, 7, 1]}
+                position={[0, 3.5, 3]}
               />
               <Lightformer
                 form="rect"

@@ -15,6 +15,106 @@ export interface EqSettings {
   brilliance14k: number;
 }
 
+export interface SpatialPosition {
+  /** Left (-1) to Right (+1) */
+  panX: number;
+  /** Front (+1) to Back (-1) */
+  frontBackZ: number;
+  /** Near (0.5) to Far (3.0) */
+  distance: number;
+}
+
+export type AudioPresetId = 'immersive' | 'studio' | 'ambient' | 'cinema';
+
+export interface AudioPresetConfig {
+  id: AudioPresetId;
+  label: string;
+  description: string;
+  eq: EqSettings;
+  spatialEnabled: boolean;
+  delayWet: number;
+  delayFeedback: number;
+  delayTime: number;
+  position: SpatialPosition;
+}
+
+export const DEFAULT_SPATIAL_POSITION: SpatialPosition = {
+  panX: 0,
+  frontBackZ: 0.25,
+  distance: 1.0,
+};
+
+export const AUDIO_PRESETS: Record<AudioPresetId, AudioPresetConfig> = {
+  immersive: {
+    id: 'immersive',
+    label: 'Immersive',
+    description: 'Wide stereo orbit with lifted sub-bass & air',
+    eq: {
+      subBass60: 4,
+      bass230: 2,
+      mid910: 0,
+      presence3k6: 3,
+      brilliance14k: 4,
+    },
+    spatialEnabled: true,
+    delayWet: 0.26,
+    delayFeedback: 0.28,
+    delayTime: 0.24,
+    position: { panX: 0, frontBackZ: 0.15, distance: 1.05 },
+  },
+  studio: {
+    id: 'studio',
+    label: 'Studio',
+    description: 'Flat reference EQ with direct near-field image',
+    eq: {
+      subBass60: 0,
+      bass230: 0,
+      mid910: 0,
+      presence3k6: 0,
+      brilliance14k: 0,
+    },
+    spatialEnabled: false,
+    delayWet: 0,
+    delayFeedback: 0,
+    delayTime: 0.18,
+    position: { panX: 0, frontBackZ: 0.65, distance: 0.75 },
+  },
+  ambient: {
+    id: 'ambient',
+    label: 'Ambient',
+    description: 'Soft high shelf & spacious atmospheric tail',
+    eq: {
+      subBass60: 2,
+      bass230: 1,
+      mid910: -1,
+      presence3k6: -2,
+      brilliance14k: 3,
+    },
+    spatialEnabled: true,
+    delayWet: 0.36,
+    delayFeedback: 0.4,
+    delayTime: 0.36,
+    position: { panX: -0.15, frontBackZ: -0.35, distance: 1.65 },
+  },
+  cinema: {
+    id: 'cinema',
+    label: 'Cinema',
+    description: 'Deep low-end weight with crisp dialogue presence',
+    eq: {
+      subBass60: 6,
+      bass230: 3,
+      mid910: 2,
+      presence3k6: 4,
+      brilliance14k: 2,
+    },
+    spatialEnabled: true,
+    delayWet: 0.2,
+    delayFeedback: 0.22,
+    delayTime: 0.28,
+    position: { panX: 0, frontBackZ: -0.1, distance: 1.2 },
+  },
+};
+
 export interface PlaybackSnapshot {
   state: PlaybackState;
   trackId: string | null;
@@ -81,11 +181,14 @@ export class SpatialAudioEngine {
   private masterGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private panner: StereoPannerNode | null = null;
+  private depthFilter: BiquadFilterNode | null = null;
+  private distanceGain: GainNode | null = null;
   private eq60: BiquadFilterNode | null = null;
   private eq230: BiquadFilterNode | null = null;
   private eq910: BiquadFilterNode | null = null;
   private eq3600: BiquadFilterNode | null = null;
   private eq14000: BiquadFilterNode | null = null;
+  private delayNode: DelayNode | null = null;
   private delayFeedback: GainNode | null = null;
   private delaySendGain: GainNode | null = null;
 
@@ -98,6 +201,9 @@ export class SpatialAudioEngine {
 
   private readonly dataArray: Uint8Array<ArrayBuffer> = new Uint8Array(
     new ArrayBuffer(128)
+  );
+  private readonly timeDomainArray: Uint8Array<ArrayBuffer> = new Uint8Array(
+    new ArrayBuffer(256)
   );
   private readonly bands: FrequencyBands = {
     bass: 0,
@@ -120,8 +226,25 @@ export class SpatialAudioEngine {
 
   // Spatial processing OFF by default for pure flat uncolored stereo output
   private spatialEnabled = false;
+  private spatialAutoOrbit = false;
+  private spatialDelayWet = 0.22;
+  private spatialDelayFeedback = 0.24;
+  private spatialDelayTime = 0.24;
+  private spatialPosition: SpatialPosition = { ...DEFAULT_SPATIAL_POSITION };
   private isMuted = false;
   private volume = 0.72;
+
+  // Optional explicitly-labeled Web Audio API Demo Synth (real audio, zero fake FFT)
+  private demoSynthActive = false;
+  private demoSynthPlaying = false;
+  private demoSynthDurationSec = 64;
+  private demoSynthStartCtxTime = 0;
+  private demoSynthOffsetSec = 0;
+  private demoSynthTimer: number | null = null;
+  private demoSynthMasterGain: GainNode | null = null;
+  private demoSynthNodes: (OscillatorNode | AudioNode)[] = [];
+  private demoSynthOscillators: OscillatorNode[] = [];
+  private demoSynthStepIndex = 0;
 
   private onEndedCb: (() => void) | null = null;
   private onDurationCb:
@@ -249,7 +372,17 @@ export class SpatialAudioEngine {
       analyser.channelCountMode = 'explicit';
 
       const panner = ctx.createStereoPanner();
-      panner.pan.value = 0;
+      panner.pan.value = this.spatialPosition.panX;
+
+      // Subtle front/back tonal cue (transparent at frontBackZ >= 0.6 or neutral)
+      const depthFilter = ctx.createBiquadFilter();
+      depthFilter.type = 'lowpass';
+      depthFilter.frequency.value = 22050;
+      depthFilter.Q.value = 0.65;
+
+      // Distance attenuation stage (1.0 when spatial is neutral)
+      const distanceGain = ctx.createGain();
+      distanceGain.gain.value = 1.0;
 
       // 5-band parametric EQ chain (0 dB flat by default)
       const eq60 = ctx.createBiquadFilter();
@@ -282,13 +415,15 @@ export class SpatialAudioEngine {
 
       // Isolated wet spatial delay bus (gain = 0 when spatialEnabled is false)
       const delayNode = ctx.createDelay(1.0);
-      delayNode.delayTime.value = 0.24;
+      delayNode.delayTime.value = this.spatialDelayTime;
 
       const delayFeedback = ctx.createGain();
-      delayFeedback.gain.value = this.spatialEnabled ? 0.24 : 0;
+      delayFeedback.gain.value = this.spatialEnabled
+        ? this.spatialDelayFeedback
+        : 0;
 
       const delaySendGain = ctx.createGain();
-      delaySendGain.gain.value = this.spatialEnabled ? 0.22 : 0;
+      delaySendGain.gain.value = this.spatialEnabled ? this.spatialDelayWet : 0;
 
       const initDeckNodes = (deck: AudioDeck) => {
         const gainNode = ctx.createGain();
@@ -301,8 +436,10 @@ export class SpatialAudioEngine {
       initDeckNodes(this.deckB);
 
       // Dry bit-transparent stereo path + optional wet spatial path
-      panner.connect(eq60);
-      panner.connect(delaySendGain);
+      panner.connect(depthFilter);
+      depthFilter.connect(distanceGain);
+      distanceGain.connect(eq60);
+      distanceGain.connect(delaySendGain);
       delaySendGain.connect(delayNode);
       delayNode.connect(delayFeedback);
       delayFeedback.connect(delayNode);
@@ -321,13 +458,18 @@ export class SpatialAudioEngine {
       this.masterGain = masterGain;
       this.analyser = analyser;
       this.panner = panner;
+      this.depthFilter = depthFilter;
+      this.distanceGain = distanceGain;
       this.eq60 = eq60;
       this.eq230 = eq230;
       this.eq910 = eq910;
       this.eq3600 = eq3600;
       this.eq14000 = eq14000;
+      this.delayNode = delayNode;
       this.delayFeedback = delayFeedback;
       this.delaySendGain = delaySendGain;
+
+      this.applySpatialPositionToNodes();
 
       this.computeBandBins(
         ctx.sampleRate,
@@ -567,6 +709,11 @@ export class SpatialAudioEngine {
     const ctx = this.ensureContext();
     if (!ctx) return false;
 
+    // Ensure optional demo synth stops immediately when a real track loads
+    if (this.demoSynthActive) {
+      this.stopDemoSynth(false);
+    }
+
     const standby = this.getStandbyDeck();
     if (standby.preloadedUrl === url) {
       const previous = this.getActiveDeck();
@@ -640,6 +787,11 @@ export class SpatialAudioEngine {
     const ctx = this.ensureContext();
     if (!ctx) return false;
 
+    // Ensure optional demo synth stops immediately when a real track loads
+    if (this.demoSynthActive) {
+      this.stopDemoSynth(false);
+    }
+
     deck.userPaused = false;
     const sessionId = deck.sessionId;
     const playPromise = deck.audioEl.play();
@@ -666,6 +818,11 @@ export class SpatialAudioEngine {
     if (!deck.audioEl || !deck.currentMediaUrl) return false;
     const ctx = this.ensureContext();
     if (!ctx) return false;
+
+    // Ensure optional demo synth stops immediately when a real track loads
+    if (this.demoSynthActive) {
+      this.stopDemoSynth(false);
+    }
 
     deck.userPaused = false;
     deck.audioEl.currentTime = 0;
@@ -731,6 +888,11 @@ export class SpatialAudioEngine {
 
     const ctx = this.ensureContext();
     if (!ctx) return false;
+
+    // Ensure optional demo synth stops immediately when a real track loads
+    if (this.demoSynthActive) {
+      this.stopDemoSynth(false);
+    }
 
     const outgoing = this.getActiveDeck();
     const incoming = this.getStandbyDeck();
@@ -830,15 +992,323 @@ export class SpatialAudioEngine {
   }
 
   public stop(): void {
+    this.stopDemoSynth(false);
     this.clearDeck(this.deckA);
     this.clearDeck(this.deckB);
     this.clearOrbitRaf();
     this.bufferedPct = 0;
 
-    if (this.panner && this.ctx) {
+    if (this.panner && this.ctx && !this.spatialEnabled) {
       this.panner.pan.setTargetAtTime(0, this.ctx.currentTime, 0.15);
     }
     this.setState('idle');
+  }
+
+  private applySpatialPositionToNodes(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const { panX, frontBackZ, distance } = this.spatialPosition;
+    const clampedPan = Math.max(-1, Math.min(1, panX));
+    const clampedZ = Math.max(-1, Math.min(1, frontBackZ));
+    const clampedDist = Math.max(0.5, Math.min(3.0, distance));
+
+    if (this.panner && !this.spatialAutoOrbit) {
+      this.panner.pan.setTargetAtTime(clampedPan, now, 0.05);
+    }
+
+    if (this.depthFilter) {
+      // Front (+1) => bright 22kHz, Center (0) => ~14kHz (when spatial on), Back (-1) => warmer 2.2kHz
+      const targetCutoff = !this.spatialEnabled
+        ? 22050
+        : clampedZ >= 0
+          ? 12000 + clampedZ * 10050
+          : 2200 + (clampedZ + 1) * 9800;
+      this.depthFilter.frequency.setTargetAtTime(targetCutoff, now, 0.08);
+    }
+
+    if (this.distanceGain) {
+      // Inverse-like gentle curve so far sounds remain audible
+      const targetGain = !this.spatialEnabled
+        ? 1.0
+        : Math.max(0.32, Math.min(1.12, 1.08 / (0.65 + clampedDist * 0.42)));
+      this.distanceGain.gain.setTargetAtTime(targetGain, now, 0.08);
+    }
+
+    if (this.delaySendGain && this.delayFeedback && this.delayNode) {
+      const distWetBoost = this.spatialEnabled
+        ? Math.min(0.45, this.spatialDelayWet + (clampedDist - 1) * 0.08 + (clampedZ < 0 ? -clampedZ * 0.08 : 0))
+        : 0;
+      this.delayNode.delayTime.setTargetAtTime(this.spatialDelayTime, now, 0.1);
+      this.delaySendGain.gain.setTargetAtTime(Math.max(0, distWetBoost), now, 0.09);
+      this.delayFeedback.gain.setTargetAtTime(
+        this.spatialEnabled ? this.spatialDelayFeedback : 0,
+        now,
+        0.09
+      );
+    }
+  }
+
+  public setSpatialPosition(next: Partial<SpatialPosition>): void {
+    this.spatialPosition = {
+      panX:
+        typeof next.panX === 'number'
+          ? Math.max(-1, Math.min(1, next.panX))
+          : this.spatialPosition.panX,
+      frontBackZ:
+        typeof next.frontBackZ === 'number'
+          ? Math.max(-1, Math.min(1, next.frontBackZ))
+          : this.spatialPosition.frontBackZ,
+      distance:
+        typeof next.distance === 'number'
+          ? Math.max(0.5, Math.min(3.0, next.distance))
+          : this.spatialPosition.distance,
+    };
+    this.applySpatialPositionToNodes();
+  }
+
+  public getSpatialPosition(): SpatialPosition {
+    return { ...this.spatialPosition };
+  }
+
+  public setSpatialAutoOrbit(enabled: boolean): void {
+    this.spatialAutoOrbit = enabled;
+    if (enabled && this.spatialEnabled && (this.playbackState === 'playing' || this.demoSynthPlaying)) {
+      this.startSpatialOrbit();
+    } else {
+      this.clearOrbitRaf();
+      this.applySpatialPositionToNodes();
+    }
+  }
+
+  public applyPreset(presetId: AudioPresetId): AudioPresetConfig {
+    const preset = AUDIO_PRESETS[presetId];
+    this.setEq(preset.eq);
+    this.spatialDelayWet = preset.delayWet;
+    this.spatialDelayFeedback = preset.delayFeedback;
+    this.spatialDelayTime = preset.delayTime;
+    this.spatialEnabled = preset.spatialEnabled;
+    this.spatialPosition = { ...preset.position };
+    this.applySpatialPositionToNodes();
+    return preset;
+  }
+
+  /**
+   * Starts an explicitly-labeled Web Audio API synthesized ambient demo signal.
+   * Signal routes through the REAL panner, depth filter, delay, 5-band EQ,
+   * master gain, and AnalyserNode so every spatial control & visualizer reacts genuinely.
+   */
+  public startDemoSynth(startAtSec = 0): boolean {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.panner) return false;
+
+    // Pause any active media deck without destroying its loaded element
+    const activeDeck = this.getActiveDeck();
+    if (activeDeck.audioEl && !activeDeck.audioEl.paused) {
+      activeDeck.userPaused = true;
+      activeDeck.audioEl.pause();
+    }
+
+    this.clearDemoSynthNodes();
+
+    const synthGain = ctx.createGain();
+    synthGain.gain.setValueAtTime(0.0001, ctx.currentTime);
+    synthGain.gain.exponentialRampToValueAtTime(0.28, ctx.currentTime + 0.55);
+
+    const padFilter = ctx.createBiquadFilter();
+    padFilter.type = 'lowpass';
+    padFilter.frequency.setValueAtTime(1150, ctx.currentTime);
+    padFilter.Q.setValueAtTime(2.4, ctx.currentTime);
+
+    // Slow breathing filter LFO for organic movement
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    lfo.type = 'sine';
+    lfo.frequency.setValueAtTime(0.18, ctx.currentTime);
+    lfoGain.gain.setValueAtTime(460, ctx.currentTime);
+    lfo.connect(lfoGain);
+    lfoGain.connect(padFilter.frequency);
+    lfo.start();
+
+    synthGain.connect(this.panner);
+    padFilter.connect(synthGain);
+
+    // Ambient chord progression frequencies (Hz)
+    const chords = [
+      [174.61, 220.0, 261.63, 329.63, 392.0], // Fmaj9
+      [146.83, 174.61, 220.0, 261.63, 329.63], // Dm9
+      [130.81, 164.81, 196.0, 246.94, 293.66], // Cmaj9
+      [164.81, 196.0, 246.94, 293.66, 392.0], // Em7(add9)
+    ];
+
+    const subOsc = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    subOsc.type = 'sine';
+    subOsc.frequency.setValueAtTime(chords[0][0] / 2, ctx.currentTime);
+    subGain.gain.setValueAtTime(0.42, ctx.currentTime);
+    subOsc.connect(subGain);
+    subGain.connect(synthGain);
+    subOsc.start();
+
+    const voiceOscs: OscillatorNode[] = [];
+    const voiceGains: GainNode[] = [];
+    chords[0].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = i % 2 === 0 ? 'triangle' : 'sawtooth';
+      osc.frequency.setValueAtTime(freq, ctx.currentTime);
+      osc.detune.setValueAtTime((i - 2) * 5.5, ctx.currentTime);
+      g.gain.setValueAtTime(i === 0 ? 0.16 : 0.085, ctx.currentTime);
+      osc.connect(g);
+      g.connect(padFilter);
+      osc.start();
+      voiceOscs.push(osc);
+      voiceGains.push(g);
+    });
+
+    this.demoSynthMasterGain = synthGain;
+    this.demoSynthOscillators = [lfo, subOsc, ...voiceOscs];
+    this.demoSynthNodes = [padFilter, lfoGain, subGain, ...voiceGains, synthGain];
+    this.demoSynthActive = true;
+    this.demoSynthPlaying = true;
+    this.demoSynthOffsetSec = Math.max(
+      0,
+      Math.min(this.demoSynthDurationSec - 0.1, startAtSec)
+    );
+    this.demoSynthStartCtxTime = ctx.currentTime;
+    this.demoSynthStepIndex = Math.floor(this.demoSynthOffsetSec / 4) % chords.length;
+
+    const triggerPulse = () => {
+      if (!this.demoSynthPlaying || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      const elapsed =
+        this.demoSynthOffsetSec + (now - this.demoSynthStartCtxTime);
+      if (elapsed >= this.demoSynthDurationSec) {
+        this.demoSynthOffsetSec = 0;
+        this.demoSynthStartCtxTime = now;
+      }
+
+      const chord = chords[this.demoSynthStepIndex % chords.length];
+      subOsc.frequency.setTargetAtTime(chord[0] / 2, now, 0.25);
+      voiceOscs.forEach((osc, idx) => {
+        osc.frequency.setTargetAtTime(chord[idx] ?? chord[0], now, 0.22);
+      });
+
+      // Gentle rhythmic bass pulse + soft harmonic ping for clear bass/mid/treble FFT separation
+      subGain.gain.cancelScheduledValues(now);
+      subGain.gain.setValueAtTime(0.42, now);
+      subGain.gain.linearRampToValueAtTime(0.62, now + 0.08);
+      subGain.gain.exponentialRampToValueAtTime(0.24, now + 1.1);
+
+      const chimeOsc = this.ctx.createOscillator();
+      const chimeGain = this.ctx.createGain();
+      chimeOsc.type = 'sine';
+      chimeOsc.frequency.setValueAtTime(chord[4] * 4, now);
+      chimeGain.gain.setValueAtTime(0.0001, now);
+      chimeGain.gain.linearRampToValueAtTime(0.065, now + 0.03);
+      chimeGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.9);
+      chimeOsc.connect(chimeGain);
+      chimeGain.connect(this.panner!);
+      chimeOsc.start(now);
+      chimeOsc.stop(now + 0.95);
+
+      this.demoSynthStepIndex = (this.demoSynthStepIndex + 1) % chords.length;
+    };
+
+    triggerPulse();
+    this.demoSynthTimer = window.setInterval(triggerPulse, 2000);
+    this.applySpatialPositionToNodes();
+    if (this.spatialEnabled && this.spatialAutoOrbit) {
+      this.startSpatialOrbit();
+    }
+    return true;
+  }
+
+  public pauseDemoSynth(): void {
+    if (!this.demoSynthActive || !this.demoSynthPlaying) return;
+    if (this.ctx) {
+      this.demoSynthOffsetSec = this.getDemoSynthTimeSec();
+    }
+    this.demoSynthPlaying = false;
+    this.clearDemoSynthNodes();
+    this.clearOrbitRaf();
+  }
+
+  public stopDemoSynth(_emitIdle = false): void {
+    this.demoSynthActive = false;
+    this.demoSynthPlaying = false;
+    this.demoSynthOffsetSec = 0;
+    this.clearDemoSynthNodes();
+    this.clearOrbitRaf();
+  }
+
+  public seekDemoSynth(sec: number): void {
+    this.demoSynthOffsetSec = Math.max(0, Math.min(this.demoSynthDurationSec, sec));
+    if (this.ctx && this.demoSynthPlaying) {
+      this.demoSynthStartCtxTime = this.ctx.currentTime;
+    }
+  }
+
+  public isDemoSynthActive(): boolean {
+    return this.demoSynthActive;
+  }
+
+  public isDemoSynthPlaying(): boolean {
+    return this.demoSynthPlaying;
+  }
+
+  public getDemoSynthDurationSec(): number {
+    return this.demoSynthDurationSec;
+  }
+
+  public getDemoSynthTimeSec(): number {
+    if (!this.demoSynthActive) return 0;
+    if (!this.demoSynthPlaying || !this.ctx) {
+      return this.demoSynthOffsetSec;
+    }
+    const elapsed =
+      this.demoSynthOffsetSec + (this.ctx.currentTime - this.demoSynthStartCtxTime);
+    return elapsed % this.demoSynthDurationSec;
+  }
+
+  public getActiveSourceKind(): 'stream' | 'demo-synth' | 'none' {
+    if (this.demoSynthActive) return 'demo-synth';
+    const deck = this.getActiveDeck();
+    if (deck.currentMediaUrl) return 'stream';
+    return 'none';
+  }
+
+  private clearDemoSynthNodes(): void {
+    if (this.demoSynthTimer !== null) {
+      window.clearInterval(this.demoSynthTimer);
+      this.demoSynthTimer = null;
+    }
+    const now = this.ctx?.currentTime;
+    if (this.demoSynthMasterGain && now !== undefined) {
+      try {
+        this.demoSynthMasterGain.gain.cancelScheduledValues(now);
+        this.demoSynthMasterGain.gain.setTargetAtTime(0.0001, now, 0.03);
+      } catch {
+        // ignore closed context
+      }
+    }
+    for (const osc of this.demoSynthOscillators) {
+      try {
+        osc.stop();
+        osc.disconnect();
+      } catch {
+        // ignore already stopped
+      }
+    }
+    for (const node of this.demoSynthNodes) {
+      try {
+        node.disconnect();
+      } catch {
+        // ignore already disconnected
+      }
+    }
+    this.demoSynthOscillators = [];
+    this.demoSynthNodes = [];
+    this.demoSynthMasterGain = null;
   }
 
   private clearDeck(deck: AudioDeck): void {
@@ -867,19 +1337,16 @@ export class SpatialAudioEngine {
     this.spatialEnabled = enabled;
     if (!this.ctx) return;
 
-    const now = this.ctx.currentTime;
-    if (this.delaySendGain) {
-      this.delaySendGain.gain.setTargetAtTime(enabled ? 0.22 : 0, now, 0.12);
-    }
-    if (this.delayFeedback) {
-      this.delayFeedback.gain.setTargetAtTime(enabled ? 0.24 : 0, now, 0.12);
-    }
+    this.applySpatialPositionToNodes();
     if (!enabled) {
       this.clearOrbitRaf();
       if (this.panner) {
-        this.panner.pan.setTargetAtTime(0, now, 0.12);
+        this.panner.pan.setTargetAtTime(0, this.ctx.currentTime, 0.12);
       }
-    } else if (this.playbackState === 'playing') {
+    } else if (
+      this.spatialAutoOrbit &&
+      (this.playbackState === 'playing' || this.demoSynthPlaying)
+    ) {
       this.startSpatialOrbit();
     }
   }
@@ -984,7 +1451,9 @@ export class SpatialAudioEngine {
 
   public getByteFrequencyData(): Uint8Array<ArrayBuffer> {
     const activelyAudible =
-      this.playbackState === 'playing' || this.playbackState === 'seeking';
+      this.playbackState === 'playing' ||
+      this.playbackState === 'seeking' ||
+      this.demoSynthPlaying;
     if (
       this.analyser &&
       this.ctx &&
@@ -999,6 +1468,25 @@ export class SpatialAudioEngine {
     return this.dataArray;
   }
 
+  public getByteTimeDomainData(): Uint8Array<ArrayBuffer> {
+    const activelyAudible =
+      this.playbackState === 'playing' ||
+      this.playbackState === 'seeking' ||
+      this.demoSynthPlaying;
+    if (
+      this.analyser &&
+      this.ctx &&
+      this.ctx.state === 'running' &&
+      activelyAudible &&
+      !this.isMuted
+    ) {
+      this.analyser.getByteTimeDomainData(this.timeDomainArray);
+    } else {
+      this.timeDomainArray.fill(128);
+    }
+    return this.timeDomainArray;
+  }
+
   public getFrequencyBands(): FrequencyBands {
     const data = this.getByteFrequencyData();
     const len = data.length;
@@ -1007,7 +1495,7 @@ export class SpatialAudioEngine {
       !this.analyser ||
       !this.ctx ||
       this.ctx.state !== 'running' ||
-      this.playbackState !== 'playing' ||
+      (this.playbackState !== 'playing' && !this.demoSynthPlaying) ||
       this.isMuted
     ) {
       this.bands.bass = 0;
@@ -1066,9 +1554,15 @@ export class SpatialAudioEngine {
 
   private startSpatialOrbit(): void {
     this.clearOrbitRaf();
-    if (!this.spatialEnabled) return;
+    if (!this.spatialEnabled || !this.spatialAutoOrbit) return;
     const updateOrbit = () => {
-      if (this.playbackState !== 'playing' || !this.spatialEnabled) return;
+      if (
+        (this.playbackState !== 'playing' && !this.demoSynthPlaying) ||
+        !this.spatialEnabled ||
+        !this.spatialAutoOrbit
+      ) {
+        return;
+      }
       if (this.ctx && this.panner) {
         const azimuth = Math.sin(this.ctx.currentTime * 0.85) * 0.68;
         this.panner.pan.setTargetAtTime(azimuth, this.ctx.currentTime, 0.06);

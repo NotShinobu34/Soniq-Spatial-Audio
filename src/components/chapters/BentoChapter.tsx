@@ -59,7 +59,7 @@ export function BentoChapter({
 
             <MaskedReveal reducedMotion={reducedMotion}>
               <h2 className="font-display font-bold tracking-[-0.03em] leading-[1.04] text-3xl sm:text-4xl lg:text-5xl text-balance">
-                Engineered for Reference-Grade Listening
+                Engineered for Transparent Web Audio Fidelity
               </h2>
             </MaskedReveal>
           </div>
@@ -68,26 +68,37 @@ export function BentoChapter({
             className="text-sm sm:text-base max-w-md leading-relaxed"
             style={{ color: 'var(--text-secondary)' }}
           >
-            Every node in SONIQ’s streaming fabric is calibrated for studio headroom,
-            deterministic handoff, and instant offline recall.
+            Live browser DSP runs directly on your device today, alongside
+            clearly marked roadmap targets for future streaming upgrades.
           </p>
         </div>
 
         {/* Asymmetric 6-Column Bento Grid */}
         <div className="grid grid-cols-1 md:grid-cols-6 gap-4 sm:gap-5">
-          {/* Tile 1 (Wide): 24-Bit FLAC Streaming Metrics */}
+          {/* Tile 1 (Wide): Web Audio Processing Pipeline */}
           <SpotlightCard className="md:col-span-4 p-6 sm:p-7">
             <div className="flex flex-col justify-between h-full gap-6">
               <div className="flex items-start justify-between gap-4">
                 <div className="space-y-1.5">
-                  <span
-                    className="font-mono-tabular text-[11px] uppercase tracking-wider"
-                    style={{ color: 'var(--accent-emerald-text)' }}
-                  >
-                    Master Stream Pipeline
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className="font-mono-tabular text-[11px] uppercase tracking-wider"
+                      style={{ color: 'var(--accent-emerald-text)' }}
+                    >
+                      Live DSP Pipeline
+                    </span>
+                    <span
+                      className="font-mono-tabular text-[10px] uppercase px-2 py-0.5 rounded-full border"
+                      style={{
+                        borderColor: 'rgba(16, 185, 129, 0.35)',
+                        color: 'var(--accent-emerald-text)',
+                      }}
+                    >
+                      Working Now
+                    </span>
+                  </div>
                   <h3 className="font-display font-semibold text-xl sm:text-2xl tracking-tight">
-                    24-Bit / 192 kHz Uncompressed FLAC
+                    32-Bit Float Web Audio Graph &amp; 5-Band EQ
                   </h3>
                 </div>
                 <div
@@ -108,9 +119,9 @@ export function BentoChapter({
               <div className="space-y-3">
                 <div className="space-y-1.5">
                   <div className="flex justify-between text-xs font-mono-tabular">
-                    <span>SONIQ Studio Master</span>
+                    <span>Local Files &amp; Lossless Browser Input</span>
                     <span style={{ color: 'var(--accent-emerald-text)' }}>
-                      9,216 kbps
+                      Device Native
                     </span>
                   </div>
                   <div
@@ -121,7 +132,7 @@ export function BentoChapter({
                       className="h-full rounded-full w-[94%]"
                       style={{
                         background:
-                          'linear-gradient(90deg, var(--accent-emerald), var(--accent-violet))',
+                          'linear-gradient(90deg, var(--accent-emerald), var(--accent-cyan), var(--accent-violet))',
                       }}
                     />
                   </div>
@@ -132,16 +143,16 @@ export function BentoChapter({
                     className="flex justify-between text-xs font-mono-tabular"
                     style={{ color: 'var(--text-muted)' }}
                   >
-                    <span>Standard Lossy Stream</span>
-                    <span>320 kbps</span>
+                    <span>Server-Side 24-Bit / 192 kHz FLAC Vault</span>
+                    <span>Planned</span>
                   </div>
                   <div
                     className="h-2 rounded-full overflow-hidden"
                     style={{ backgroundColor: 'var(--bg-pill)' }}
                   >
                     <div
-                      className="h-full rounded-full w-[12%]"
-                      style={{ backgroundColor: 'var(--text-muted)' }}
+                      className="h-full rounded-full w-[28%]"
+                      style={{ backgroundColor: 'var(--accent-violet)' }}
                     />
                   </div>
                 </div>
@@ -149,53 +160,53 @@ export function BentoChapter({
             </div>
           </SpotlightCard>
 
-          {/* Tile 2 (Narrow): Sub-15ms Cross-Device Handoff */}
+          {/* Tile 2 (Narrow): FFT & Waveform Telemetry */}
           <SpotlightCard className="md:col-span-2 p-6 sm:p-7">
             <div className="flex flex-col justify-between h-full gap-5">
               <div className="flex items-start justify-between gap-3">
                 <div
                   className="size-10 rounded-xl flex items-center justify-center border"
                   style={{
-                    backgroundColor: 'rgba(139, 92, 246, 0.12)',
-                    borderColor: 'rgba(139, 92, 246, 0.28)',
+                    backgroundColor: 'rgba(6, 182, 212, 0.12)',
+                    borderColor: 'rgba(6, 182, 212, 0.28)',
                   }}
                 >
                   <Zap
                     className="size-5"
-                    style={{ color: 'var(--accent-violet-text)' }}
+                    style={{ color: 'var(--accent-cyan-text)' }}
                     aria-hidden="true"
                   />
                 </div>
                 <span
-                  className="font-mono-tabular text-[11px] uppercase px-2.5 py-0.5 rounded-full border"
+                  className="font-mono-tabular text-[10px] uppercase px-2.5 py-0.5 rounded-full border"
                   style={{
-                    borderColor: 'var(--border-hairline)',
+                    borderColor: 'rgba(16, 185, 129, 0.35)',
                     color: 'var(--accent-emerald-text)',
                   }}
                 >
-                  SYNC LOCKED
+                  LIVE
                 </span>
               </div>
 
               <div>
                 <div className="font-display font-bold text-3xl sm:text-4xl tracking-tight font-mono-tabular">
-                  &lt; 15 ms
+                  60 fps
                 </div>
                 <h3 className="font-display font-semibold text-base mt-1">
-                  Cross-Device Handoff
+                  Zero-Allocation Visualizer
                 </h3>
                 <p
                   className="text-xs sm:text-sm mt-1.5 leading-relaxed"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  Seamless acoustic state transfer from desktop DAC to spatial
-                  headphones without phase drift.
+                  Pre-allocated FFT and waveform buffers update visuals smoothly
+                  outside React re-render cycles.
                 </p>
               </div>
             </div>
           </SpotlightCard>
 
-          {/* Tile 3 (Medium): Neural Stem Separation */}
+          {/* Tile 3 (Medium): Stem Separation UI Preview */}
           <SpotlightCard className="md:col-span-3 p-6 sm:p-7">
             <div className="space-y-4">
               <div className="flex items-start justify-between gap-3">
@@ -204,10 +215,10 @@ export function BentoChapter({
                     className="font-mono-tabular text-[11px] uppercase tracking-wider"
                     style={{ color: 'var(--accent-violet-text)' }}
                   >
-                    Interactive Stem Isolation
+                    Planned · Interactive UI Preview
                   </span>
                   <h3 className="font-display font-semibold text-xl tracking-tight mt-0.5">
-                    Neural Stem Separation
+                    Stem Isolation Controls
                   </h3>
                 </div>
                 <Layers
@@ -267,7 +278,7 @@ export function BentoChapter({
             </div>
           </SpotlightCard>
 
-          {/* Tile 4 (Medium): Offline Lossless Caching */}
+          {/* Tile 4 (Medium): Local Audio Import & Persistence */}
           <SpotlightCard className="md:col-span-3 p-6 sm:p-7">
             <div className="flex flex-col justify-between h-full gap-5">
               <div className="flex items-start justify-between gap-3">
@@ -276,10 +287,10 @@ export function BentoChapter({
                     className="font-mono-tabular text-[11px] uppercase tracking-wider"
                     style={{ color: 'var(--accent-emerald-text)' }}
                   >
-                    Predictive Edge Vault
+                    Working Now · Browser Storage
                   </span>
                   <h3 className="font-display font-semibold text-xl tracking-tight mt-0.5">
-                    Offline Lossless Caching
+                    Local Audio &amp; State Recall
                   </h3>
                 </div>
                 <HardDriveDownload
@@ -293,13 +304,13 @@ export function BentoChapter({
                 className="text-sm leading-relaxed"
                 style={{ color: 'var(--text-secondary)' }}
               >
-                Pre-stages your next three mood transitions in encrypted local
-                FLAC blocks so tunnels, flights, and zero-signal zones never break
-                playback.
+                Import your own audio files directly into the browser Web Player
+                with zero upload required, while playlists, EQ curves, theme,
+                and playback recovery persist in local storage.
               </p>
 
               <div
-                className="flex items-center justify-between pt-3 border-t text-xs font-mono-tabular"
+                className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t text-xs font-mono-tabular"
                 style={{ borderColor: 'var(--border-hairline)' }}
               >
                 <span className="inline-flex items-center gap-1.5">
@@ -308,17 +319,17 @@ export function BentoChapter({
                     style={{ color: 'var(--accent-emerald-text)' }}
                     aria-hidden="true"
                   />
-                  AES-256 LOCAL VAULT
+                  LOCAL-FIRST AUDIO
                 </span>
                 <span style={{ color: 'var(--accent-emerald-text)' }}>
-                  0.0 MS BUFFER
+                  ZERO UPLOAD
                 </span>
               </div>
             </div>
           </SpotlightCard>
         </div>
 
-        {/* High-Contrast Final CTA Bar (leaving center bottom clear for settled 3D disc) */}
+        {/* High-Contrast Final CTA Bar */}
         <SpotlightCard elevated className="p-6 sm:p-8">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
             <div className="space-y-1.5">
@@ -326,10 +337,10 @@ export function BentoChapter({
                 className="font-mono-tabular text-xs uppercase tracking-widest"
                 style={{ color: 'var(--accent-emerald-text)' }}
               >
-                Ready for Pure Lossless Spatial Audio
+                Ready to Explore the Listening Room
               </div>
               <h3 className="font-display font-bold text-2xl sm:text-3xl tracking-tight">
-                Step Inside the SONIQ Listening Room
+                Step Inside the SONIQ Web Player
               </h3>
             </div>
 
@@ -337,7 +348,7 @@ export function BentoChapter({
               <button
                 type="button"
                 onClick={onOpenWebPlayer}
-                className="focus-ring h-12 px-6 rounded-full text-sm font-semibold text-white inline-flex items-center gap-2 transition-transform duration-150 active:scale-95 cursor-pointer"
+                className="focus-ring soniq-cta-btn h-12 px-6 rounded-full text-sm font-semibold text-white inline-flex items-center gap-2 cursor-pointer"
                 style={{
                   background:
                     'linear-gradient(135deg, var(--accent-emerald) 0%, var(--accent-emerald-deep) 100%)',
@@ -354,17 +365,18 @@ export function BentoChapter({
 
       {/* Subtle Spacer + Studio Footer */}
       <footer
-        className="max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 mt-20 pt-6 border-t flex flex-col sm:flex-row items-center justify-between gap-3 text-xs"
+        id="site-footer"
+        className="max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 mt-20 pt-6 border-t flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-center sm:text-left"
         style={{
           borderColor: 'var(--border-hairline)',
           color: 'var(--text-muted)',
         }}
       >
         <div className="font-mono-tabular">
-          SONIQ SPATIAL AUDIO · DESIGNED FOR 24-BIT / 192 KHZ FIDELITY
+          SONIQ SPATIAL AUDIO · WEB AUDIO API &amp; THREE.JS
         </div>
         <div className="font-mono-tabular">
-          MIDNIGHT STUDIO &amp; ALABASTER VINYL CALIBRATED
+          MIDNIGHT STUDIO &amp; ALABASTER VINYL THEMES
         </div>
       </footer>
     </section>
