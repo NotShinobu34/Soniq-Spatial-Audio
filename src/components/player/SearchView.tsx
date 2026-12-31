@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Clock3,
   Disc3,
+  ExternalLink,
   Heart,
   History,
   ListMusic,
@@ -15,16 +16,27 @@ import {
   User,
   Video,
   X,
+  Youtube,
 } from 'lucide-react';
 import {
   buildLocalSearchIndex,
+  mergeSearchResultsByRelevance,
   searchLocalIndex,
+  syncLocalSearchIndex,
+  type LocalSearchIndex,
 } from '../../lib/localSearch';
 import {
   browseCatalogEntity,
   fetchUnifiedSuggestions,
   unifiedCatalogSearch,
 } from '../../lib/searchProviders';
+import {
+  fetchOfficialYouTubeConfigStatus,
+  mapOfficialYouTubeVideoToTrack,
+  searchOfficialYouTube,
+  type OfficialYouTubeSearchResponse,
+} from '../../lib/youtubeOfficialProvider';
+import type { YouTubeConfigState } from '../../../server/youtubeDataApiBackend';
 import type {
   AutocompleteEntitySuggestion,
   CatalogAlbum,
@@ -104,6 +116,9 @@ function readRecentSearches(): string[] {
 
 function getSourceLabel(track: Track, inLibrary: boolean): string {
   if (track.provider === 'local' || track.source === 'local') return 'Local File';
+  if (track.provider === 'youtube' || track.source === 'youtube') {
+    return inLibrary ? 'Library · YouTube' : 'YouTube';
+  }
   if (track.provider === 'ytmusic' || track.source === 'ytmusic') {
     return inLibrary ? 'Library · YT Music' : 'YouTube Music';
   }
@@ -154,10 +169,24 @@ export function SearchView({
   const [isLoadingEntity, setIsLoadingEntity] = useState(false);
   const [entityError, setEntityError] = useState<string | null>(null);
 
+  // Official YouTube Data API v3 state (explicit submit ONLY to preserve daily quota)
+  const [ytConfigState, setYtConfigState] =
+    useState<YouTubeConfigState>('disabled');
+  const [submittedYtQuery, setSubmittedYtQuery] = useState('');
+  const [ytSubmitTick, setYtSubmitTick] = useState(0);
+  const [ytResponse, setYtResponse] =
+    useState<OfficialYouTubeSearchResponse | null>(null);
+  const [isSearchingYt, setIsSearchingYt] = useState(false);
+  const [isLoadingMoreYt, setIsLoadingMoreYt] = useState(false);
+  const [ytError, setYtError] = useState<string | null>(null);
+
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const suggestRequestIdRef = useRef(0);
   const searchRequestIdRef = useRef(0);
+  const ytRequestIdRef = useRef(0);
   const entityRequestIdRef = useRef(0);
+  const isComposingRef = useRef(false);
+  const localIndexRef = useRef<LocalSearchIndex | null>(null);
 
   const saveRecentSearch = (term: string) => {
     const cleaned = term.trim();
@@ -198,8 +227,9 @@ export function SearchView({
     };
   }, []);
 
-  // Fast 170ms debounce for remote autocomplete suggestions
+  // Fast 170ms debounce for remote autocomplete suggestions (respects IME composition)
   useEffect(() => {
+    if (isComposingRef.current) return;
     const q = query.trim();
     if (q.length < 2 || providerScope === 'library') {
       suggestRequestIdRef.current += 1;
@@ -243,8 +273,9 @@ export function SearchView({
     };
   }, [onRegisterTracks, providerScope, query]);
 
-  // 280ms debounce for full remote catalog search
+  // 280ms debounce for full remote catalog search only (local search is instant via F39 fix)
   useEffect(() => {
+    if (isComposingRef.current) return;
     const timer = window.setTimeout(() => {
       setDebouncedQuery(query);
     }, 280);
@@ -293,7 +324,9 @@ export function SearchView({
           res.albums.length > 0 ||
           res.playlists.length > 0;
 
-        if (!hasAny && ytErr && providerScope !== 'audius') {
+        if (!hasAny && res.providerStatus.audius === 'unsupported' && audiusErr) {
+          setSearchError(audiusErr);
+        } else if (!hasAny && ytErr && providerScope !== 'audius') {
           setSearchError(ytErr);
         } else if (!hasAny && audiusErr && providerScope === 'audius') {
           setSearchError(audiusErr);
@@ -317,6 +350,147 @@ export function SearchView({
     return () => controller.abort();
   }, [debouncedQuery, onRegisterTracks, providerScope, retryTick, searchType]);
 
+  // Query official YouTube server config status once on mount (0 quota units)
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchOfficialYouTubeConfigStatus(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setYtConfigState(res.state);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setYtConfigState('temporarily_unavailable');
+        }
+      });
+    return () => controller.abort();
+  }, []);
+
+  // Explicit-submit Official YouTube Data API v3 search (NEVER fires while typing)
+  useEffect(() => {
+    const q = submittedYtQuery.trim();
+    if (
+      !q ||
+      ytConfigState !== 'configured' ||
+      providerScope === 'library' ||
+      providerScope === 'audius' ||
+      searchType === 'album'
+    ) {
+      return;
+    }
+
+    const reqId = ++ytRequestIdRef.current;
+    const controller = new AbortController();
+    const ytType: 'video' | 'channel' | 'playlist' =
+      searchType === 'artist'
+        ? 'channel'
+        : searchType === 'playlist'
+        ? 'playlist'
+        : 'video';
+
+    setIsSearchingYt(true);
+    setYtError(null);
+
+    searchOfficialYouTube({
+      query: q,
+      type: ytType,
+      musicOnly: searchType === 'song',
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted || ytRequestIdRef.current !== reqId) {
+          return;
+        }
+        setYtResponse(res);
+        if (res.videos.length > 0) {
+          onRegisterTracks(res.videos.map(mapOfficialYouTubeVideoToTrack));
+        }
+        if (res.status === 'quota_exhausted') {
+          setYtConfigState('quota_exhausted');
+          setYtError(res.error || 'YouTube Data API daily quota exhausted.');
+        } else if (res.status !== 'ok' && res.status !== 'empty') {
+          setYtError(res.error || 'Official YouTube search unavailable.');
+        } else {
+          setYtError(null);
+        }
+      })
+      .catch(() => {
+        if (controller.signal.aborted || ytRequestIdRef.current !== reqId) {
+          return;
+        }
+        setYtError('Unable to reach official YouTube search backend.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && ytRequestIdRef.current === reqId) {
+          setIsSearchingYt(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [onRegisterTracks, providerScope, searchType, submittedYtQuery, ytConfigState, ytSubmitTick]);
+
+  const submitOfficialYouTubeSearch = (term: string) => {
+    const cleaned = term.trim();
+    if (cleaned.length < 2) return;
+    setSubmittedYtQuery(cleaned);
+    setYtSubmitTick((n) => n + 1);
+  };
+
+  const handleLoadMoreYt = async () => {
+    if (!ytResponse?.nextPageToken || isLoadingMoreYt || !submittedYtQuery.trim()) {
+      return;
+    }
+    const reqId = ytRequestIdRef.current;
+    const ytType: 'video' | 'channel' | 'playlist' =
+      searchType === 'artist'
+        ? 'channel'
+        : searchType === 'playlist'
+        ? 'playlist'
+        : 'video';
+    setIsLoadingMoreYt(true);
+    try {
+      const next = await searchOfficialYouTube({
+        query: submittedYtQuery.trim(),
+        type: ytType,
+        pageToken: ytResponse.nextPageToken,
+        musicOnly: searchType === 'song',
+      });
+      if (ytRequestIdRef.current !== reqId) return;
+      if (next.videos.length > 0) {
+        onRegisterTracks(next.videos.map(mapOfficialYouTubeVideoToTrack));
+      }
+      if (next.status !== 'ok' && next.status !== 'empty') {
+        setYtError(next.error || 'Unable to load additional YouTube results.');
+        return;
+      }
+      setYtResponse((prev) => {
+        if (!prev) return next;
+        const dedupe = <T,>(arr: T[], keyFn: (x: T) => string) => {
+          const seen = new Set<string>();
+          return arr.filter((item) => {
+            const k = keyFn(item);
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+        };
+        return {
+          ...prev,
+          videos: dedupe([...prev.videos, ...next.videos], (v) => v.videoId),
+          channels: dedupe([...prev.channels, ...next.channels], (c) => c.channelId),
+          playlists: dedupe([...prev.playlists, ...next.playlists], (p) => p.playlistId),
+          nextPageToken: next.nextPageToken,
+          quota: next.quota ?? prev.quota,
+        };
+      });
+    } finally {
+      if (ytRequestIdRef.current === reqId) {
+        setIsLoadingMoreYt(false);
+      }
+    }
+  };
+
   const handleLoadMore = async () => {
     if (!catalogResponse?.nextCursor || isLoadingMore) return;
     const q = debouncedQuery.trim();
@@ -335,9 +509,10 @@ export function SearchView({
       );
       if (controller.signal.aborted || searchRequestIdRef.current !== reqId) return;
 
-      // F17: Keep existing page-1 results when continuation fails or expires
+      // F17 & Phase 14: Keep existing page-1 results when continuation fails or expires
       const pageFailed =
-        nextPage.providerStatus.ytmusic === 'error' &&
+        (nextPage.providerStatus.ytmusic === 'error' ||
+          nextPage.providerStatus.audius === 'error') &&
         nextPage.songs.length === 0 &&
         nextPage.videos.length === 0 &&
         nextPage.artists.length === 0 &&
@@ -345,7 +520,8 @@ export function SearchView({
         nextPage.playlists.length === 0;
       if (pageFailed) {
         setSearchError(
-          nextPage.providerStatus.ytmusicError ||
+          nextPage.providerStatus.audiusError ||
+            nextPage.providerStatus.ytmusicError ||
             'Pagination cursor expired. Restart search to continue.'
         );
         setCatalogResponse((prev) =>
@@ -381,7 +557,9 @@ export function SearchView({
         };
       });
     } finally {
-      setIsLoadingMore(false);
+      if (searchRequestIdRef.current === reqId) {
+        setIsLoadingMore(false);
+      }
     }
   };
 
@@ -433,7 +611,9 @@ export function SearchView({
     return tracks.filter((t) => {
       if (t.isDemo || t.provider === 'demo') return false;
       const isPlayable =
-        Boolean(t.audioUrl) || (t.provider === 'ytmusic' && Boolean(t.videoId));
+        Boolean(t.audioUrl) ||
+        ((t.provider === 'ytmusic' || t.provider === 'youtube') &&
+          Boolean(t.videoId));
       if (!isPlayable) return false;
       return (
         t.source === 'local' ||
@@ -443,20 +623,38 @@ export function SearchView({
     });
   }, [librarySavedIds, tracks]);
 
-  const localSearchIndex = useMemo(
-    () => buildLocalSearchIndex(eligibleLibraryTracks),
-    [eligibleLibraryTracks]
-  );
+  // F39: Incremental local index avoids full rebuilds when unrelated track fields change
+  const localIndexRevision = useMemo(() => {
+    if (!localIndexRef.current) {
+      localIndexRef.current = buildLocalSearchIndex(eligibleLibraryTracks);
+    } else {
+      syncLocalSearchIndex(localIndexRef.current, eligibleLibraryTracks);
+    }
+    return localIndexRef.current.revision;
+  }, [eligibleLibraryTracks]);
 
-  const localLibraryMatches = useMemo(() => {
-    if (!debouncedQuery.trim()) return eligibleLibraryTracks;
-    return searchLocalIndex(localSearchIndex, debouncedQuery).map(
-      (r) => r.track
-    );
-  }, [debouncedQuery, eligibleLibraryTracks, localSearchIndex]);
+  // F39: Instant local search reads raw `query` directly (zero 280ms remote debounce delay)
+  const localLibraryScoredMatches = useMemo(() => {
+    const idx = localIndexRef.current;
+    if (!idx) return [];
+    if (!query.trim()) {
+      return eligibleLibraryTracks.map((track) => ({ track, score: 0 }));
+    }
+    return searchLocalIndex(idx, query);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [eligibleLibraryTracks, localIndexRevision, query]);
+
+  const localLibraryMatches = useMemo(
+    () => localLibraryScoredMatches.map((r) => r.track),
+    [localLibraryScoredMatches]
+  );
 
   const remoteTracks = useMemo(() => {
     if (!catalogResponse || providerScope === 'library') return [];
+    // Never show outdated remote results when the active query has drifted
+    if (catalogResponse.query.trim().toLowerCase() !== query.trim().toLowerCase()) {
+      return [];
+    }
     const list =
       searchType === 'video'
         ? catalogResponse.videos
@@ -470,10 +668,10 @@ export function SearchView({
       seen.add(t.id);
       return true;
     });
-  }, [catalogResponse, providerScope, searchType]);
+  }, [catalogResponse, providerScope, query, searchType]);
 
   const combinedTracks = useMemo(() => {
-    if (!debouncedQuery.trim()) {
+    if (!query.trim()) {
       return localLibraryMatches;
     }
     if (providerScope === 'library') {
@@ -487,6 +685,14 @@ export function SearchView({
       return [];
     }
 
+    if (providerScope === 'all') {
+      return mergeSearchResultsByRelevance(
+        localLibraryScoredMatches,
+        remoteTracks,
+        query
+      );
+    }
+
     const seen = new Set<string>();
     const merged: Track[] = [];
     for (const t of remoteTracks) {
@@ -495,19 +701,12 @@ export function SearchView({
         merged.push(t);
       }
     }
-    if (providerScope === 'all') {
-      for (const t of localLibraryMatches) {
-        if (!seen.has(t.id)) {
-          seen.add(t.id);
-          merged.push(t);
-        }
-      }
-    }
     return merged;
   }, [
-    debouncedQuery,
     localLibraryMatches,
+    localLibraryScoredMatches,
     providerScope,
+    query,
     remoteTracks,
     searchType,
   ]);
@@ -537,6 +736,7 @@ export function SearchView({
     saveRecentSearch(term);
     setQuery(term);
     setDebouncedQuery(term);
+    submitOfficialYouTubeSearch(term);
     setDropdownOpen(false);
   };
 
@@ -557,6 +757,15 @@ export function SearchView({
     }
     handleSelectSuggestionQuery(entity.title);
   };
+
+  const isRemotePending =
+    providerScope !== 'library' &&
+    Boolean(query.trim()) &&
+    (isSearching || query.trim() !== debouncedQuery.trim());
+
+  const activeCatalogMatchesQuery =
+    Boolean(catalogResponse) &&
+    catalogResponse!.query.trim().toLowerCase() === query.trim().toLowerCase();
 
   const totalMatches =
     combinedTracks.length +
@@ -615,6 +824,13 @@ export function SearchView({
             autoComplete="off"
             value={query}
             onFocus={() => setDropdownOpen(true)}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              isComposingRef.current = false;
+              setQuery(e.currentTarget.value);
+            }}
             onChange={(e) => {
               setQuery(e.target.value);
               setDropdownOpen(true);
@@ -642,6 +858,9 @@ export function SearchView({
               onClick={() => {
                 setQuery('');
                 setDebouncedQuery('');
+                setSubmittedYtQuery('');
+                setYtResponse(null);
+                setYtError(null);
                 setSuggestions(null);
                 setCatalogResponse(null);
                 setActiveEntity(null);
@@ -1057,7 +1276,7 @@ export function SearchView({
       )}
 
       {/* Regional & Genre Quick-Discovery Tiles (when query is blank) */}
-      {!debouncedQuery.trim() && !activeEntity && (
+      {!query.trim() && !activeEntity && (
         <section aria-labelledby="browse-genres-heading" className="space-y-3.5">
           <h2
             id="browse-genres-heading"
@@ -1073,6 +1292,7 @@ export function SearchView({
                 onClick={() => {
                   setQuery(tile.query);
                   setDebouncedQuery(tile.query);
+                  submitOfficialYouTubeSearch(tile.query);
                   setSearchType('all');
                   setDropdownOpen(false);
                 }}
@@ -1099,11 +1319,11 @@ export function SearchView({
               id="search-results-heading"
               className="font-display font-semibold text-lg tracking-tight"
             >
-              {debouncedQuery.trim()
-                ? `Results for “${debouncedQuery.trim()}” (${totalMatches})`
+              {query.trim()
+                ? `Results for “${query.trim()}” (${totalMatches})`
                 : 'In Your Playable Library'}
             </h2>
-            {debouncedQuery.trim() && (
+            {query.trim() && (
               <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-[11px]">
                 {catalogResponse?.providerStatus.ytmusic === 'ok' && (
                   <span
@@ -1121,9 +1341,260 @@ export function SearchView({
                     {localLibraryMatches.length} in Library
                   </span>
                 )}
+                {providerScope !== 'library' &&
+                  providerScope !== 'audius' &&
+                  ytConfigState === 'configured' &&
+                  searchType !== 'album' &&
+                  query.trim().length >= 2 &&
+                  submittedYtQuery.trim().toLowerCase() !==
+                    query.trim().toLowerCase() && (
+                    <button
+                      type="button"
+                      onClick={() => submitOfficialYouTubeSearch(query)}
+                      className="focus-ring px-2.5 py-1 rounded-full border inline-flex items-center gap-1 cursor-pointer hover:bg-[var(--bg-pill)]"
+                      style={{
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <Youtube className="size-3 text-rose-500" aria-hidden="true" />
+                      <span>Search YouTube</span>
+                    </button>
+                  )}
               </div>
             )}
           </div>
+
+          {/* Official YouTube Data API v3 Results (explicit submit only) */}
+          {providerScope !== 'library' &&
+            providerScope !== 'audius' &&
+            submittedYtQuery.trim() &&
+            query.trim().toLowerCase() ===
+              submittedYtQuery.trim().toLowerCase() &&
+            (isSearchingYt ||
+              ytError ||
+              (ytResponse &&
+                (ytResponse.videos.length > 0 ||
+                  ytResponse.channels.length > 0 ||
+                  ytResponse.playlists.length > 0))) && (
+              <div className="soniq-glass rounded-2xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    className="font-mono-tabular text-[11px] uppercase tracking-widest inline-flex items-center gap-1.5"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    <Youtube className="size-3.5 text-rose-500" aria-hidden="true" />
+                    <span>YouTube (Official Player)</span>
+                    {ytResponse?.cached && (
+                      <span
+                        className="px-1.5 py-0.5 rounded border text-[9px]"
+                        style={{ borderColor: 'var(--border-hairline)' }}
+                      >
+                        Cached
+                      </span>
+                    )}
+                  </div>
+                  {isSearchingYt && (
+                    <span
+                      className="inline-flex items-center gap-1.5 font-mono-tabular text-[11px]"
+                      style={{ color: 'var(--accent-dynamic)' }}
+                    >
+                      <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                      <span>Searching YouTube...</span>
+                    </span>
+                  )}
+                </div>
+
+                {ytError && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-red-400">
+                    <span>{ytError}</span>
+                    {ytConfigState === 'configured' && (
+                      <button
+                        type="button"
+                        onClick={() => submitOfficialYouTubeSearch(submittedYtQuery)}
+                        className="underline font-semibold cursor-pointer"
+                      >
+                        Retry YouTube
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {ytResponse && ytResponse.videos.length > 0 && (() => {
+                  const ytTracks = ytResponse.videos.map(
+                    mapOfficialYouTubeVideoToTrack
+                  );
+                  const ytQueueIds = ytTracks.map((t) => t.id);
+                  return (
+                    <div className="divide-y divide-[var(--border-hairline)]">
+                      {ytTracks.map((track, i) => {
+                        const rawItem = ytResponse.videos[i];
+                        const isCurrent = track.id === activeTrackId;
+                        const canPlay = track.availability === 'official-player';
+                        return (
+                          <div
+                            key={track.id}
+                            className="py-2 px-1 flex items-center justify-between gap-3 rounded-xl hover:bg-[var(--bg-pill)]"
+                          >
+                            <button
+                              type="button"
+                              disabled={!canPlay}
+                              onClick={() => handlePickTrack(track, ytQueueIds)}
+                              className="focus-ring flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                              <TrackArtwork
+                                gradient={track.coverGradient}
+                                artworkUrl={track.artworkUrl}
+                                title={track.title}
+                                size="xs"
+                                isActive={isCurrent}
+                                isPlaying={isPlaying}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div
+                                  className="text-sm font-medium truncate"
+                                  style={{
+                                    color: isCurrent
+                                      ? 'var(--accent-dynamic)'
+                                      : 'var(--text-primary)',
+                                  }}
+                                >
+                                  {track.title}
+                                </div>
+                                <div
+                                  className="text-xs truncate"
+                                  style={{ color: 'var(--text-secondary)' }}
+                                >
+                                  {rawItem.channelTitle} ·{' '}
+                                  {canPlay
+                                    ? 'YouTube Official Player'
+                                    : 'Embed Unavailable'}
+                                </div>
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span
+                                className="font-mono-tabular text-xs hidden sm:inline"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                {track.durationSec > 0
+                                  ? formatTimeShort(track.durationSec)
+                                  : '--:--'}
+                              </span>
+                              <a
+                                href={rawItem.watchUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="focus-ring text-[11px] font-mono-tabular inline-flex items-center gap-1 px-2 py-1 rounded-full border hover:bg-[var(--bg-pill)]"
+                                style={{
+                                  borderColor: 'var(--border-hairline)',
+                                  color: 'var(--accent-dynamic)',
+                                }}
+                              >
+                                <span>Watch</span>
+                                <ExternalLink className="size-2.5" aria-hidden="true" />
+                              </a>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+
+                {ytResponse && ytResponse.channels.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {ytResponse.channels.map((ch) => (
+                      <a
+                        key={ch.channelId}
+                        href={ch.channelUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="focus-ring p-2.5 rounded-xl border flex items-center gap-3 hover:bg-[var(--bg-pill)]"
+                        style={{ borderColor: 'var(--border-hairline)' }}
+                      >
+                        <TrackArtwork
+                          gradient="linear-gradient(135deg, #450a0a 0%, #991b1b 100%)"
+                          artworkUrl={ch.thumbnailUrl}
+                          title={ch.title}
+                          size="xs"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-medium truncate">
+                            {ch.title}
+                          </div>
+                          <div
+                            className="text-xs truncate"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            YouTube Channel
+                          </div>
+                        </div>
+                        <ExternalLink className="size-3 shrink-0" aria-hidden="true" />
+                      </a>
+                    ))}
+                  </div>
+                )}
+
+                {ytResponse && ytResponse.playlists.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {ytResponse.playlists.map((pl) => (
+                      <a
+                        key={pl.playlistId}
+                        href={pl.playlistUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="focus-ring p-2.5 rounded-xl border flex items-center gap-3 hover:bg-[var(--bg-pill)]"
+                        style={{ borderColor: 'var(--border-hairline)' }}
+                      >
+                        <TrackArtwork
+                          gradient="linear-gradient(135deg, #450a0a 0%, #991b1b 100%)"
+                          artworkUrl={pl.thumbnailUrl}
+                          title={pl.title}
+                          size="xs"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-medium truncate">
+                            {pl.title}
+                          </div>
+                          <div
+                            className="text-xs truncate"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            {pl.channelTitle} · YouTube Playlist
+                          </div>
+                        </div>
+                        <ExternalLink className="size-3 shrink-0" aria-hidden="true" />
+                      </a>
+                    ))}
+                  </div>
+                )}
+
+                {ytResponse?.nextPageToken && (
+                  <div className="flex justify-center pt-1">
+                    <button
+                      type="button"
+                      disabled={isLoadingMoreYt}
+                      onClick={handleLoadMoreYt}
+                      className="focus-ring h-8 px-4 rounded-full border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--bg-pill)',
+                        borderColor: 'var(--border-strong)',
+                      }}
+                    >
+                      {isLoadingMoreYt && (
+                        <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                      )}
+                      <span>
+                        {isLoadingMoreYt
+                          ? 'Loading more...'
+                          : 'Load More YouTube Results'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
           {partialWarning && (
             <div
@@ -1184,8 +1655,9 @@ export function SearchView({
           )}
 
           {/* Top Result Spotlight */}
-          {debouncedQuery.trim() &&
+          {query.trim() &&
             searchType === 'all' &&
+            activeCatalogMatchesQuery &&
             catalogResponse?.topResult && (
               <div className="soniq-glass rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
                 {catalogResponse.topResult.track ? (
@@ -1424,18 +1896,18 @@ export function SearchView({
             )}
 
           {/* Empty state */}
-          {totalMatches === 0 && !isSearching && !searchError ? (
+          {totalMatches === 0 && !isRemotePending && !searchError ? (
             <div className="soniq-glass rounded-2xl p-8 text-center space-y-3">
               <p className="font-display font-semibold text-base">
-                {debouncedQuery.trim()
-                  ? `No matching results for “${debouncedQuery.trim()}”`
+                {query.trim()
+                  ? `No matching results for “${query.trim()}”`
                   : 'Your playable library is ready'}
               </p>
               <p
                 className="text-sm max-w-lg mx-auto leading-relaxed"
                 style={{ color: 'var(--text-secondary)' }}
               >
-                {debouncedQuery.trim()
+                {query.trim()
                   ? 'Try alternate spellings, native scripts (Tamil, Hindi, English), or switch between YouTube Music and Audius catalogs.'
                   : 'Search above across YouTube Music & Audius or import local audio files in Your Library.'}
               </p>

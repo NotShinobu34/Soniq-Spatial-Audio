@@ -1,24 +1,51 @@
 import type { LyricLine, LyricsSource, LyricsStatus, Track } from '../types/soniq';
 import {
+  buildLyricsRecordingIdentity,
+  sanitizeLyricsTextField,
+  sanitizeTrackTitle,
+  type LyricsRecordingIdentity,
+  type LyricsVersionKind,
+} from './lyricsIdentity';
+import {
+  canSyncedSupersedePlain,
+  compareLyricsEvaluations,
+  evaluateLyricsCandidate,
+  type LyricsMatchEvaluation,
+} from './lyricsMatcher';
+import {
+  buildVersionedLyricsCacheKey,
+  LyricsCache,
+  MAX_LYRICS_CACHE_ENTRIES,
+  NEGATIVE_CACHE_TTL_MS,
+  POSITIVE_CACHE_TTL_MS,
+} from './lyricsCache';
+import {
   classifyTrackProvenance,
   type TrackProvenance,
 } from './trackPrivacy';
 
+export { sanitizeTrackTitle };
+export type { LyricsRecordingIdentity, LyricsVersionKind };
+
 const LRCLIB_API_BASE = 'https://lrclib.net/api';
 const CLASHGRAM_LYRICS_API = 'https://clashgram.org/v1/lyrics';
-const POSITIVE_CACHE_TTL_MS = 30 * 60 * 1000;
-const NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
-const MAX_LYRICS_CACHE_ENTRIES = 120;
+const MAX_LYRICS_PAYLOAD_CHARS = 200_000;
+const MAX_LYRICS_LINES = 2_000;
+const MAX_LYRICS_LINE_CHARS = 1_000;
+const MAX_SEARCH_CANDIDATES = 50;
+const MAX_OFFSET_MS = 60_000;
+const MAX_LRC_MINUTES = 600;
 
 interface LrcLibRecord {
-  id?: number;
+  id?: number | string;
   trackName?: string;
   artistName?: string;
   albumName?: string;
-  duration?: number;
+  duration?: number | null;
   instrumental?: boolean;
   syncedLyrics?: string | null;
   plainLyrics?: string | null;
+  recordingId?: string;
 }
 
 interface ClashgramLineItem {
@@ -29,6 +56,13 @@ interface ClashgramLineItem {
 }
 
 interface ClashgramResponse {
+  title?: string;
+  trackName?: string;
+  artist?: string;
+  artistName?: string;
+  album?: string;
+  albumName?: string;
+  duration?: number | null;
   instrumental?: boolean;
   syncedLyrics?: string | null;
   plainLyrics?: string | null;
@@ -44,44 +78,70 @@ export interface LyricsLookupResult {
   errorMessage?: string;
 }
 
-interface CachedEntry {
-  result: LyricsLookupResult;
-  cachedAt: number;
+interface InFlightEntry {
+  controller: AbortController;
+  promise: Promise<LyricsLookupResult>;
+  subscribers: number;
+  generation: number;
+  globalGeneration: number;
+  settled: boolean;
 }
 
-const lyricsCache = new Map<string, CachedEntry>();
-const inFlightLookups = new Map<string, Promise<LyricsLookupResult>>();
+const lyricsCache = new LyricsCache({
+  maxEntries: MAX_LYRICS_CACHE_ENTRIES,
+  positiveTtlMs: POSITIVE_CACHE_TTL_MS,
+  negativeTtlMs: NEGATIVE_CACHE_TTL_MS,
+});
+
+const inFlightLookups = new Map<string, InFlightEntry>();
+const keyGenerations = new Map<string, number>();
+let globalCacheGeneration = 0;
+
+function nextKeyGeneration(key: string): number {
+  const next = (keyGenerations.get(key) ?? 0) + 1;
+  keyGenerations.set(key, next);
+  // Prevent unbounded growth of generation counters
+  if (keyGenerations.size > 500) {
+    const oldest = keyGenerations.keys().next().value;
+    if (oldest) keyGenerations.delete(oldest);
+  }
+  return next;
+}
+
+function getKeyGeneration(key: string): number {
+  return keyGenerations.get(key) ?? 0;
+}
+
+function createAbortError(message = 'The operation was aborted.'): Error {
+  if (typeof DOMException === 'function') {
+    return new DOMException(message, 'AbortError');
+  }
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
 
 function isAbortError(err: unknown): boolean {
   return (
-    (err instanceof DOMException && err.name === 'AbortError') ||
+    (typeof DOMException !== 'undefined' &&
+      err instanceof DOMException &&
+      err.name === 'AbortError') ||
     (err instanceof Error && err.name === 'AbortError')
   );
 }
 
-function pruneLyricsCache(): void {
-  const now = Date.now();
-  for (const [k, entry] of lyricsCache.entries()) {
-    const ttl =
-      entry.result.status === 'empty'
-        ? NEGATIVE_CACHE_TTL_MS
-        : POSITIVE_CACHE_TTL_MS;
-    if (now - entry.cachedAt >= ttl) {
-      lyricsCache.delete(k);
-    }
-  }
-  while (lyricsCache.size > MAX_LYRICS_CACHE_ENTRIES) {
-    const oldestKey = lyricsCache.keys().next().value;
-    if (!oldestKey) break;
-    lyricsCache.delete(oldestKey);
-  }
-}
-
-export function clearLyricsCacheForTrack(cacheKey: string): void {
-  lyricsCache.delete(cacheKey);
+export function clearLyricsCacheForTrack(cacheKeyOrIdentity: string | LyricsRecordingIdentity): void {
+  const key =
+    typeof cacheKeyOrIdentity === 'string'
+      ? cacheKeyOrIdentity
+      : buildVersionedLyricsCacheKey(cacheKeyOrIdentity);
+  nextKeyGeneration(key);
+  lyricsCache.delete(cacheKeyOrIdentity);
 }
 
 export function clearAllLyricsCache(): void {
+  globalCacheGeneration += 1;
+  keyGenerations.clear();
   lyricsCache.clear();
   inFlightLookups.clear();
 }
@@ -94,63 +154,39 @@ export function getLyricsCacheStats(): {
   return {
     cacheSize: lyricsCache.size,
     inFlightSize: inFlightLookups.size,
-    maxEntries: MAX_LYRICS_CACHE_ENTRIES,
+    maxEntries: lyricsCache.max,
   };
-}
-
-/**
- * Strips noisy release labels like `(Official Video)`, `(Audio)`, `(Remastered)`,
- * preserving meaningful words and non-Latin Unicode scripts.
- */
-export function sanitizeTrackTitle(rawTitle: string): string {
-  return rawTitle
-    .normalize('NFKC')
-    .replace(
-      /\s*[(\[]\s*(?:official\b[^)\]]*|audio\b[^)\]]*|video\b[^)\]]*|lyric(?:s)?\b[^)\]]*|visualizer\b[^)\]]*|remaster(?:ed)?\b[^)\]]*|feat\.?[^)\]]*|ft\.?[^)\]]*|explicit\b[^)\]]*|clean\b[^)\]]*|deluxe\b[^)\]]*|radio\s*edit\b[^)\]]*|bonus\s*track\b[^)\]]*)[)\]]/gi,
-      ''
-    )
-    .replace(
-      /\s*[-–—]\s*(?:remaster(?:ed)?|official\s*(?:audio|video)|radio\s*edit|single\s*version)\b.*$/i,
-      ''
-    )
-    .replace(/\s+(?:feat\.?|ft\.?)\s+.*$/i, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
-}
-
-function extractArtistTokens(rawArtist: string): string[] {
-  const cleaned = rawArtist
-    .normalize('NFKC')
-    .replace(/\s+(?:feat\.?|ft\.?|&|x|,)\s+/gi, ',')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return cleaned;
-}
-
-function normalizeMatch(value: string): string {
-  return value
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\p{M}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
 }
 
 const LRC_TIMESTAMP_RE = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
 const LRC_OFFSET_RE = /^\[offset:\s*([+-]?\d+)\s*\]$/i;
 const LRC_META_TAG_RE = /^\[(?:ar|ti|al|au|by|re|ve|length):.*\]$/i;
 
+function sanitizeLyricLineText(raw: string): string {
+  // eslint-disable-next-line no-control-regex
+  return raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '').trim().slice(0, MAX_LYRICS_LINE_CHARS);
+}
+
 /**
- * Parses `[mm:ss.xx]` / `[mm:ss.xxx]` LRC timestamps, multiple timestamps per line,
- * metadata tags, and `[offset:+/-ms]` adjustments.
+ * Parses `[mm:ss]`, `[mm:ss.xx]`, and `[mm:ss.xxx]` LRC timestamps, multiple
+ * timestamps per line, metadata tags, duplicate timestamps (preserving order),
+ * and bounded `[offset:+/-ms]` adjustments.
+ *
+ * Rejects non-string, oversized, non-finite, negative, or invalid payloads
+ * without fabricating timestamps.
  */
 export function parseLrcTimestamps(lrcText: string): LyricLine[] {
-  const parsed: LyricLine[] = [];
+  if (typeof lrcText !== 'string' || !lrcText || lrcText.length > MAX_LYRICS_PAYLOAD_CHARS) {
+    return [];
+  }
+
+  const parsed: Array<{ time: number; text: string; order: number }> = [];
   const rawLines = lrcText.split(/\r?\n/);
   let offsetSec = 0;
+  let orderCounter = 0;
 
   for (const rawLine of rawLines) {
+    if (parsed.length >= MAX_LYRICS_LINES) break;
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
 
@@ -158,7 +194,8 @@ export function parseLrcTimestamps(lrcText: string): LyricLine[] {
     if (offsetMatch) {
       const ms = Number(offsetMatch[1]);
       if (Number.isFinite(ms)) {
-        offsetSec = ms / 1000;
+        const clampedMs = Math.max(-MAX_OFFSET_MS, Math.min(MAX_OFFSET_MS, ms));
+        offsetSec = clampedMs / 1000;
       }
       continue;
     }
@@ -172,115 +209,88 @@ export function parseLrcTimestamps(lrcText: string): LyricLine[] {
     while ((match = LRC_TIMESTAMP_RE.exec(rawLine)) !== null) {
       const mins = Number(match[1]);
       const secs = Number(match[2]);
-      if (!Number.isFinite(mins) || !Number.isFinite(secs) || secs >= 60) continue;
+      if (
+        !Number.isFinite(mins) ||
+        !Number.isFinite(secs) ||
+        mins < 0 ||
+        mins >= MAX_LRC_MINUTES ||
+        secs < 0 ||
+        secs >= 60
+      ) {
+        continue;
+      }
       const fracRaw = match[3] ?? '0';
       const frac = Number(fracRaw) / Math.pow(10, fracRaw.length);
       if (!Number.isFinite(frac)) continue;
-      timestamps.push(Math.max(0, mins * 60 + secs + frac + offsetSec));
+      const computed = mins * 60 + secs + frac + offsetSec;
+      if (!Number.isFinite(computed)) continue;
+      timestamps.push(Math.max(0, computed));
     }
 
     if (timestamps.length === 0) continue;
 
-    const text = rawLine.replace(LRC_TIMESTAMP_RE, '').trim();
+    const text = sanitizeLyricLineText(rawLine.replace(LRC_TIMESTAMP_RE, ''));
     if (!text) continue;
 
     for (const time of timestamps) {
-      parsed.push({ time, text });
+      if (parsed.length >= MAX_LYRICS_LINES) break;
+      parsed.push({ time, text, order: orderCounter++ });
     }
   }
 
-  return parsed.sort((a, b) => a.time - b.time);
+  return parsed
+    .sort((a, b) => (a.time !== b.time ? a.time - b.time : a.order - b.order))
+    .map(({ time, text }) => ({ time, text }));
 }
 
-function mapPlainLines(plainLyrics: string): LyricLine[] {
-  return plainLyrics
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .map((text) => ({ time: -1, text }));
+function mapPlainLines(plainLyrics: unknown): LyricLine[] {
+  if (typeof plainLyrics !== 'string' || !plainLyrics || plainLyrics.length > MAX_LYRICS_PAYLOAD_CHARS) {
+    return [];
+  }
+  const result: LyricLine[] = [];
+  for (const raw of plainLyrics.split(/\r?\n/)) {
+    if (result.length >= MAX_LYRICS_LINES) break;
+    const text = sanitizeLyricLineText(raw);
+    if (text) result.push({ time: -1, text });
+  }
+  return result;
 }
 
-function scoreLrcCandidate(
-  record: LrcLibRecord,
-  cleanTitle: string,
-  artistTokens: string[],
-  albumName: string,
-  durationSec: number
-): number {
-  const rTitle = normalizeMatch(sanitizeTrackTitle(record.trackName ?? ''));
-  const tTitle = normalizeMatch(cleanTitle);
-  const rArtist = normalizeMatch(record.artistName ?? '');
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 
-  if (!rTitle || !tTitle) return -999;
-
-  let score = 0;
-  if (rTitle === tTitle) score += 200;
-  else if (rTitle.startsWith(tTitle) || tTitle.startsWith(rTitle)) score += 120;
-  else if (rTitle.includes(tTitle) || tTitle.includes(rTitle)) score += 70;
-  else return -500;
-
-  if (artistTokens.length > 0 && rArtist) {
-    let matchedArtist = false;
-    for (const artistPart of artistTokens) {
-      const partNorm = normalizeMatch(artistPart);
-      if (!partNorm) continue;
-      if (
-        rArtist === partNorm ||
-        rArtist.includes(partNorm) ||
-        partNorm.includes(rArtist)
-      ) {
-        matchedArtist = true;
-        score += 150;
-        break;
-      }
-      const subTokens = partNorm.split(' ').filter((w) => w.length > 2);
-      if (subTokens.some((tok) => rArtist.includes(tok))) {
-        matchedArtist = true;
-        score += 80;
-        break;
-      }
+async function readSafeJson(res: Response): Promise<{ ok: true; value: unknown } | { ok: false }> {
+  try {
+    const text = await res.text();
+    if (text.length > MAX_LYRICS_PAYLOAD_CHARS * 2) {
+      return { ok: false };
     }
-    if (!matchedArtist) return -400;
-  }
-
-  if (albumName && record.albumName) {
-    const rAlbum = normalizeMatch(record.albumName);
-    const tAlbum = normalizeMatch(albumName);
-    if (rAlbum && tAlbum && (rAlbum === tAlbum || rAlbum.includes(tAlbum))) {
-      score += 40;
+    if (!text.trim()) {
+      return { ok: false };
     }
+    const parsed: unknown = JSON.parse(text);
+    return { ok: true, value: parsed };
+  } catch {
+    return { ok: false };
   }
-
-  if (
-    durationSec > 10 &&
-    typeof record.duration === 'number' &&
-    record.duration > 10
-  ) {
-    const diff = Math.abs(record.duration - durationSec);
-    if (diff <= 3) score += 90;
-    else if (diff <= 8) score += 45;
-    else if (diff <= 15) score += 10;
-    else return -300;
-  }
-
-  if (record.syncedLyrics) score += 25;
-  return score;
 }
 
 function extractClashgramLyrics(
   data: ClashgramResponse
 ): { lines: LyricLine[]; isSynced: boolean; instrumental: boolean } {
-  if (data.instrumental) {
+  if (data.instrumental === true) {
     return { lines: [], isSynced: false, instrumental: true };
   }
 
   const hasTimestamp =
     typeof data.lyrics === 'string' &&
+    data.lyrics.length <= MAX_LYRICS_PAYLOAD_CHARS &&
     /\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/.test(data.lyrics);
 
   const lrcCandidate =
-    data.syncedLyrics ||
-    data.lrc ||
+    (typeof data.syncedLyrics === 'string' ? data.syncedLyrics : null) ||
+    (typeof data.lrc === 'string' ? data.lrc : null) ||
     (hasTimestamp && typeof data.lyrics === 'string' ? data.lyrics : null);
 
   if (lrcCandidate) {
@@ -297,23 +307,34 @@ function extractClashgramLyrics(
     : null;
 
   if (arrayCandidate && arrayCandidate.length > 0) {
-    const mapped: LyricLine[] = [];
+    const mapped: Array<{ time: number; text: string; order: number }> = [];
+    let order = 0;
     for (const entry of arrayCandidate) {
-      const text = (entry.text ?? entry.words ?? '').trim();
+      if (mapped.length >= MAX_LYRICS_LINES) break;
+      if (!isPlainObject(entry)) continue;
+      const rawText =
+        typeof entry.text === 'string'
+          ? entry.text
+          : typeof entry.words === 'string'
+          ? entry.words
+          : '';
+      const text = sanitizeLyricLineText(rawText);
       if (!text) continue;
       const time =
-        typeof entry.time === 'number'
+        typeof entry.time === 'number' && Number.isFinite(entry.time)
           ? entry.time
-          : typeof entry.startTimeMs === 'number'
+          : typeof entry.startTimeMs === 'number' && Number.isFinite(entry.startTimeMs)
           ? entry.startTimeMs / 1000
           : -1;
-      if (time >= 0) {
-        mapped.push({ time, text });
+      if (time >= 0 && time <= MAX_LRC_MINUTES * 60) {
+        mapped.push({ time, text, order: order++ });
       }
     }
     if (mapped.length > 0) {
       return {
-        lines: mapped.sort((a, b) => a.time - b.time),
+        lines: mapped
+          .sort((a, b) => (a.time !== b.time ? a.time - b.time : a.order - b.order))
+          .map(({ time, text }) => ({ time, text })),
         isSynced: true,
         instrumental: false,
       };
@@ -321,8 +342,8 @@ function extractClashgramLyrics(
   }
 
   const plainCandidate =
-    data.plainLyrics ||
-    (typeof data.lyrics === 'string' ? data.lyrics : null);
+    (typeof data.plainLyrics === 'string' ? data.plainLyrics : null) ||
+    (typeof data.lyrics === 'string' && !hasTimestamp ? data.lyrics : null);
   if (plainCandidate) {
     const plainLines = mapPlainLines(plainCandidate);
     if (plainLines.length > 0) {
@@ -340,6 +361,9 @@ export interface LyricsLookupParams {
   album?: string;
   durationSec?: number;
   provider?: Track['provider'];
+  providerTrackId?: string;
+  recordingId?: string;
+  versionKind?: Track['versionKind'] | LyricsVersionKind;
   source?: Track['source'];
   audioUrl?: string;
   isDemo?: boolean;
@@ -348,19 +372,96 @@ export interface LyricsLookupParams {
   signal?: AbortSignal;
 }
 
+/**
+ * Versioned JSON-tuple cache key capturing complete recording identity.
+ * Remains backward-compatible for callers passing only `{ trackId, title, artist }`.
+ */
 export function buildLyricsCacheKey(params: {
   trackId: string;
   title: string;
   artist: string;
+  album?: string;
+  durationSec?: number | null;
+  provider?: string;
+  providerTrackId?: string;
+  recordingId?: string;
+  versionKind?: Track['versionKind'] | LyricsVersionKind | string;
 }): string {
-  return `${params.trackId}::${sanitizeTrackTitle(params.title).toLowerCase()}::${params.artist.toLowerCase()}`;
+  return buildVersionedLyricsCacheKey(params);
 }
 
 /**
- * 3-step verified lyrics pipeline:
- * 1. LRCLIB exact `/api/get` with `track_name`, `artist_name`, `album_name`, `duration` (seconds)
- * 2. LRCLIB `/api/search` with duration & artist/title scoring validation
- * 3. Clashgram `/v1/lyrics` (with X-Client-ID) secondary fallback
+ * Attaches an individual consumer's AbortSignal to a shared in-flight request
+ * without allowing one consumer's cancellation to abort unrelated siblings.
+ * When the LAST remaining subscriber aborts, the underlying shared fetch is aborted.
+ */
+function attachSubscriber(
+  cacheKey: string,
+  entry: InFlightEntry,
+  signal?: AbortSignal
+): Promise<LyricsLookupResult> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
+  entry.subscribers += 1;
+  let released = false;
+
+  const release = (wasAborted: boolean) => {
+    if (released) return;
+    released = true;
+    entry.subscribers = Math.max(0, entry.subscribers - 1);
+    if (wasAborted && !entry.settled && entry.subscribers === 0) {
+      if (inFlightLookups.get(cacheKey) === entry) {
+        inFlightLookups.delete(cacheKey);
+      }
+      entry.controller.abort();
+    }
+  };
+
+  if (!signal) {
+    return entry.promise.finally(() => release(false));
+  }
+
+  return new Promise<LyricsLookupResult>((resolve, reject) => {
+    const onAbort = () => {
+      release(true);
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    entry.promise.then(
+      (result) => {
+        signal.removeEventListener('abort', onAbort);
+        release(false);
+        resolve(result);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        release(false);
+        reject(err);
+      }
+    );
+  });
+}
+
+function isValidLrcRecord(value: unknown): value is LrcLibRecord {
+  if (!isPlainObject(value)) return false;
+  if (value.trackName !== undefined && typeof value.trackName !== 'string') return false;
+  if (value.artistName !== undefined && typeof value.artistName !== 'string') return false;
+  if (value.duration !== undefined && value.duration !== null && typeof value.duration !== 'number') {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Recording-aware verified lyrics pipeline:
+ * 1. Strict F04 privacy classification (before cache, in-flight, URL, or fetch).
+ * 2. LRCLIB exact `/api/get` validated via Stage-A/B identity matcher.
+ * 3. LRCLIB `/api/search` scored & deterministically ranked via Stage-A/B matcher.
+ *    (Synced lyrics NEVER overwrite a stronger/exact plain match or wrong artist/version.)
+ * 4. Clashgram `/v1/lyrics` secondary fallback (only when still unresolved).
  */
 export async function fetchSyncedLyrics({
   trackId,
@@ -369,6 +470,9 @@ export async function fetchSyncedLyrics({
   album = '',
   durationSec = 0,
   provider,
+  providerTrackId,
+  recordingId,
+  versionKind,
   source,
   audioUrl,
   isDemo,
@@ -382,7 +486,7 @@ export async function fetchSyncedLyrics({
       : classifyTrackProvenance({ id: trackId, provider, source, audioUrl, isDemo });
 
   // F04 Privacy Guard: never leak local or unclassified track metadata remotely
-  // (checked before cache lookup, URL construction, or fetch calls).
+  // (checked before cache lookup, in-flight join, URL construction, or fetch calls).
   if (effectiveProvenance !== 'remote-eligible') {
     return {
       lines: [],
@@ -391,259 +495,434 @@ export async function fetchSyncedLyrics({
     };
   }
 
-  const cleanTitle = sanitizeTrackTitle(title) || title.trim();
-  const artistTokens = extractArtistTokens(artist);
-  const primaryArtist = artistTokens[0] || artist.trim();
-  const cleanAlbum =
-    album && !/open audio|local device library|single/i.test(album) ? album.trim() : '';
-
-  const cacheKey = buildLyricsCacheKey({ trackId, title, artist });
-
-  if (!bypassCache) {
-    const entry = lyricsCache.get(cacheKey);
-    if (entry) {
-      const ttl =
-        entry.result.status === 'empty'
-          ? NEGATIVE_CACHE_TTL_MS
-          : POSITIVE_CACHE_TTL_MS;
-      if (Date.now() - entry.cachedAt < ttl) {
-        // Refresh LRU ordering
-        lyricsCache.delete(cacheKey);
-        lyricsCache.set(cacheKey, entry);
-        return entry.result;
-      }
-      lyricsCache.delete(cacheKey);
-    }
-
-    // F21: Deduplicate concurrent identical lookups when no caller-specific abort signal
-    // risks cancelling a sibling subscriber.
-    if (!signal) {
-      const existing = inFlightLookups.get(cacheKey);
-      if (existing) {
-        return existing;
-      }
-    }
+  if (signal?.aborted) {
+    throw createAbortError();
   }
 
-  let plainBackup: LyricsLookupResult | null = null;
-  let instrumentalMatch = false;
-  let hadProviderFailure = false;
+  const effectiveProvider = provider ?? (source && source !== 'studio' ? source : undefined);
+  const identity = buildLyricsRecordingIdentity({
+    trackId,
+    title,
+    artist,
+    album,
+    durationSec,
+    provider: effectiveProvider,
+    providerTrackId,
+    recordingId,
+    versionKind,
+  });
+
+  const cleanTitle = sanitizeTrackTitle(identity.displayTitle || title) || identity.rawTitle;
+  const primaryArtist = identity.primaryArtist || sanitizeLyricsTextField(artist);
+  const cleanAlbum = identity.normalizedAlbum ? sanitizeLyricsTextField(album) : '';
+  const cacheKey = buildVersionedLyricsCacheKey(identity);
+
+  if (!bypassCache) {
+    const cached = lyricsCache.get(identity);
+    if (cached) {
+      return cached;
+    }
+
+    const existing = inFlightLookups.get(cacheKey);
+    if (existing && !existing.settled) {
+      return attachSubscriber(cacheKey, existing, signal);
+    }
+  } else {
+    // Explicit retry advances generation so older in-flight lookups cannot overwrite fresh data
+    nextKeyGeneration(cacheKey);
+  }
+
+  const myGlobalGen = globalCacheGeneration;
+  const myKeyGen = getKeyGeneration(cacheKey);
+  const sharedController = new AbortController();
 
   const commitCache = (res: LyricsLookupResult): LyricsLookupResult => {
-    if (res.status !== 'error') {
-      lyricsCache.delete(cacheKey);
-      lyricsCache.set(cacheKey, { result: res, cachedAt: Date.now() });
-      pruneLyricsCache();
+    if (
+      res.status !== 'error' &&
+      !sharedController.signal.aborted &&
+      globalCacheGeneration === myGlobalGen &&
+      getKeyGeneration(cacheKey) === myKeyGen
+    ) {
+      lyricsCache.set(identity, res);
     }
     return res;
   };
 
+  interface MatchSelection {
+    eval: LyricsMatchEvaluation;
+    lines: LyricLine[];
+    source: LyricsSource;
+  }
+
   const runLookup = async (): Promise<LyricsLookupResult> => {
+    let bestSynced: MatchSelection | null = null;
+    let bestPlain: MatchSelection | null = null;
+    let bestInstrumental: { eval: LyricsMatchEvaluation } | null = null;
+    let hadProviderFailure = false;
+
+    const considerSynced = (selection: MatchSelection) => {
+      if (
+        !bestSynced ||
+        compareLyricsEvaluations(
+          { eval: selection.eval, hasSynced: true, hasPlain: false },
+          { eval: bestSynced.eval, hasSynced: true, hasPlain: false }
+        ) < 0
+      ) {
+        bestSynced = selection;
+      }
+    };
+
+    const considerPlain = (selection: MatchSelection) => {
+      if (
+        !bestPlain ||
+        compareLyricsEvaluations(
+          { eval: selection.eval, hasSynced: false, hasPlain: true },
+          { eval: bestPlain.eval, hasSynced: false, hasPlain: true }
+        ) < 0
+      ) {
+        bestPlain = selection;
+      }
+    };
+
+    const considerInstrumental = (evalRes: LyricsMatchEvaluation) => {
+      if (
+        !bestInstrumental ||
+        compareLyricsEvaluations(
+          { eval: evalRes, hasSynced: false, hasPlain: false },
+          { eval: bestInstrumental.eval, hasSynced: false, hasPlain: false }
+        ) < 0
+      ) {
+        bestInstrumental = { eval: evalRes };
+      }
+    };
+
     try {
-    // Step 1: LRCLIB Exact Match (`duration` in whole seconds per lrclib.net/docs)
-    const exactParams = new URLSearchParams({
-      track_name: cleanTitle,
-      artist_name: primaryArtist,
-    });
-    if (cleanAlbum) exactParams.set('album_name', cleanAlbum);
-    if (durationSec > 10) exactParams.set('duration', String(Math.round(durationSec)));
+      // Step 1: LRCLIB Exact Match (`duration` in whole seconds per lrclib.net/docs)
+      const exactParams = new URLSearchParams({
+        track_name: cleanTitle,
+        artist_name: primaryArtist,
+      });
+      if (cleanAlbum) exactParams.set('album_name', cleanAlbum);
+      if (identity.durationSec !== null && identity.durationSec > 10) {
+        exactParams.set('duration', String(Math.round(identity.durationSec)));
+      }
 
-    const exactRes = await fetch(`${LRCLIB_API_BASE}/get?${exactParams.toString()}`, {
-      signal,
-    });
+      const exactRes = await fetch(`${LRCLIB_API_BASE}/get?${exactParams.toString()}`, {
+        signal: sharedController.signal,
+      });
 
-    if (exactRes.ok) {
-      const record = (await exactRes.json()) as LrcLibRecord;
-      if (record.instrumental) {
+      if (exactRes.ok) {
+        const parsedExact = await readSafeJson(exactRes);
+        if (!parsedExact.ok || !isValidLrcRecord(parsedExact.value)) {
+          hadProviderFailure = true;
+        } else {
+          const record = parsedExact.value;
+          const exactSyncedLines =
+            typeof record.syncedLyrics === 'string' ? parseLrcTimestamps(record.syncedLyrics) : [];
+          const exactPlainLines =
+            typeof record.plainLyrics === 'string' ? mapPlainLines(record.plainLyrics) : [];
+
+          // Backward-compatible exact-get handling when upstream omits metadata fields on an exact lookup
+          const hasAnyRecordMeta = Boolean(record.trackName || record.artistName);
+          const candidateEval = evaluateLyricsCandidate(identity, {
+            id: record.id,
+            provider: identity.provider,
+            recordingId: record.recordingId,
+            trackName: record.trackName ?? (hasAnyRecordMeta ? '' : identity.rawTitle),
+            artistName: record.artistName ?? (hasAnyRecordMeta ? '' : identity.primaryArtist),
+            albumName: record.albumName ?? (hasAnyRecordMeta ? '' : cleanAlbum),
+            duration: record.duration ?? (hasAnyRecordMeta ? null : identity.durationSec),
+            instrumental: Boolean(record.instrumental),
+            hasSyncedLyrics: exactSyncedLines.length > 0,
+            hasPlainLyrics: exactPlainLines.length > 0,
+            sourceKind: 'exact-get',
+          });
+
+          if (candidateEval.eligible) {
+            if (record.instrumental === true) {
+              considerInstrumental(candidateEval);
+              // Early return only when identity is strongly verified
+              if (candidateEval.score >= 85 && candidateEval.exactVersionMatch) {
+                return commitCache({
+                  lines: [],
+                  source: 'instrumental',
+                  status: 'instrumental',
+                });
+              }
+            } else if (exactSyncedLines.length > 0) {
+              const sel: MatchSelection = {
+                eval: candidateEval,
+                lines: exactSyncedLines,
+                source: 'lrclib-synced',
+              };
+              considerSynced(sel);
+              if (
+                candidateEval.artistMatchTier === 'exact-primary' &&
+                candidateEval.exactVersionMatch &&
+                (candidateEval.durationTier === 'strong' || candidateEval.durationTier === 'unknown')
+              ) {
+                return commitCache({
+                  lines: exactSyncedLines,
+                  source: 'lrclib-synced',
+                  status: 'ready',
+                });
+              }
+            } else if (exactPlainLines.length > 0) {
+              considerPlain({
+                eval: candidateEval,
+                lines: exactPlainLines,
+                source: 'lrclib-plain',
+              });
+            }
+          }
+        }
+      } else if (exactRes.status >= 500 || exactRes.status === 429) {
+        hadProviderFailure = true;
+      }
+
+      // Step 2: LRCLIB Search fallback (strict two-stage identity validation)
+      const searchParams = new URLSearchParams({
+        track_name: cleanTitle,
+        artist_name: primaryArtist,
+      });
+      const searchRes = await fetch(
+        `${LRCLIB_API_BASE}/search?${searchParams.toString()}`,
+        { signal: sharedController.signal }
+      );
+
+      let records: LrcLibRecord[] = [];
+      let searchReturnedValidArray = false;
+
+      if (searchRes.ok) {
+        const parsedSearch = await readSafeJson(searchRes);
+        if (parsedSearch.ok && Array.isArray(parsedSearch.value)) {
+          searchReturnedValidArray = true;
+          records = parsedSearch.value.filter(isValidLrcRecord).slice(0, MAX_SEARCH_CANDIDATES);
+        } else {
+          hadProviderFailure = true;
+        }
+      } else if (searchRes.status >= 500 || searchRes.status === 429) {
+        hadProviderFailure = true;
+      }
+
+      if (searchReturnedValidArray && records.length === 0 && !bestPlain && !bestSynced && !bestInstrumental) {
+        const broadRes = await fetch(
+          `${LRCLIB_API_BASE}/search?q=${encodeURIComponent(`${cleanTitle} ${primaryArtist}`)}`,
+          { signal: sharedController.signal }
+        );
+        if (broadRes.ok) {
+          const parsedBroad = await readSafeJson(broadRes);
+          if (parsedBroad.ok && Array.isArray(parsedBroad.value)) {
+            records = parsedBroad.value.filter(isValidLrcRecord).slice(0, MAX_SEARCH_CANDIDATES);
+          } else {
+            hadProviderFailure = true;
+          }
+        } else if (broadRes.status >= 500 || broadRes.status === 429) {
+          hadProviderFailure = true;
+        }
+      }
+
+      if (records.length > 0) {
+        const evaluated = records
+          .map((rec) => {
+            const syncedLines =
+              typeof rec.syncedLyrics === 'string' ? parseLrcTimestamps(rec.syncedLyrics) : [];
+            const plainLines =
+              typeof rec.plainLyrics === 'string' ? mapPlainLines(rec.plainLyrics) : [];
+            const evalRes = evaluateLyricsCandidate(identity, {
+              id: rec.id,
+              provider: identity.provider,
+              recordingId: rec.recordingId,
+              trackName: rec.trackName,
+              artistName: rec.artistName,
+              albumName: rec.albumName,
+              duration: rec.duration,
+              instrumental: Boolean(rec.instrumental),
+              hasSyncedLyrics: syncedLines.length > 0,
+              hasPlainLyrics: plainLines.length > 0,
+              sourceKind: 'search',
+            });
+            return { rec, eval: evalRes, syncedLines, plainLines };
+          })
+          .filter((item) => item.eval.eligible)
+          .sort((a, b) =>
+            compareLyricsEvaluations(
+              {
+                eval: a.eval,
+                hasSynced: a.syncedLines.length > 0,
+                hasPlain: a.plainLines.length > 0,
+              },
+              {
+                eval: b.eval,
+                hasSynced: b.syncedLines.length > 0,
+                hasPlain: b.plainLines.length > 0,
+              }
+            )
+          );
+
+        for (const item of evaluated) {
+          if (item.rec.instrumental === true) {
+            considerInstrumental(item.eval);
+            continue;
+          }
+          if (item.syncedLines.length > 0) {
+            considerSynced({
+              eval: item.eval,
+              lines: item.syncedLines,
+              source: 'lrclib-synced',
+            });
+          } else if (item.plainLines.length > 0) {
+            considerPlain({
+              eval: item.eval,
+              lines: item.plainLines,
+              source: 'lrclib-plain',
+            });
+          }
+        }
+      }
+
+      // Resolve Step 1 + Step 2 winner using core identity-over-sync rule
+      const finalSynced = bestSynced as MatchSelection | null;
+      const finalPlain = bestPlain as MatchSelection | null;
+      const finalInstrumental = bestInstrumental as { eval: LyricsMatchEvaluation } | null;
+
+      if (finalSynced && (!finalPlain || canSyncedSupersedePlain(finalSynced.eval, finalPlain.eval))) {
+        if (!finalInstrumental || finalSynced.eval.score >= finalInstrumental.eval.score) {
+          return commitCache({
+            lines: finalSynced.lines,
+            source: finalSynced.source,
+            status: 'ready',
+          });
+        }
+      }
+
+      if (finalPlain) {
+        if (!finalInstrumental || finalPlain.eval.score >= finalInstrumental.eval.score) {
+          return commitCache({
+            lines: finalPlain.lines,
+            source: finalPlain.source,
+            status: 'ready',
+          });
+        }
+      }
+
+      if (finalInstrumental) {
         return commitCache({
           lines: [],
           source: 'instrumental',
           status: 'instrumental',
         });
       }
-      if (record.syncedLyrics) {
-        const lines = parseLrcTimestamps(record.syncedLyrics);
-        if (lines.length > 0) {
-          return commitCache({
-            lines,
-            source: 'lrclib-synced',
-            status: 'ready',
-          });
-        }
-      }
-      if (record.plainLyrics) {
-        const lines = mapPlainLines(record.plainLyrics);
-        if (lines.length > 0) {
-          plainBackup = {
-            lines,
-            source: 'lrclib-plain',
-            status: 'ready',
-          };
-        }
-      }
-    } else if (exactRes.status >= 500 || exactRes.status === 429) {
-      hadProviderFailure = true;
-    }
 
-    // Step 2: LRCLIB Search fallback scored by title, artist, album, and closest duration
-    const searchParams = new URLSearchParams({
-      track_name: cleanTitle,
-      artist_name: primaryArtist,
-    });
-    let searchRes = await fetch(
-      `${LRCLIB_API_BASE}/search?${searchParams.toString()}`,
-      { signal }
-    );
-    let records: LrcLibRecord[] = searchRes.ok
-      ? ((await searchRes.json()) as LrcLibRecord[])
-      : [];
-
-    if (!searchRes.ok && (searchRes.status >= 500 || searchRes.status === 429)) {
-      hadProviderFailure = true;
-    }
-
-    if (Array.isArray(records) && records.length === 0) {
-      const broadRes = await fetch(
-        `${LRCLIB_API_BASE}/search?q=${encodeURIComponent(
-          `${cleanTitle} ${primaryArtist}`
-        )}`,
-        { signal }
-      );
-      if (broadRes.ok) {
-        records = (await broadRes.json()) as LrcLibRecord[];
-      } else if (broadRes.status >= 500 || broadRes.status === 429) {
-        hadProviderFailure = true;
-      }
-    }
-
-    if (Array.isArray(records) && records.length > 0) {
-      const scored = records
-        .map((rec) => ({
-          rec,
-          score: scoreLrcCandidate(
-            rec,
-            cleanTitle,
-            artistTokens,
-            cleanAlbum,
-            durationSec
-          ),
-        }))
-        .filter((x) => x.score > 0)
-        .sort((a, b) => b.score - a.score);
-
-      for (const { rec } of scored) {
-        if (rec.instrumental) {
-          instrumentalMatch = true;
-          continue;
-        }
-        if (rec.syncedLyrics) {
-          const lines = parseLrcTimestamps(rec.syncedLyrics);
-          if (lines.length > 0) {
-            return commitCache({
-              lines,
-              source: 'lrclib-synced',
-              status: 'ready',
-            });
-          }
-        }
-        if (!plainBackup && rec.plainLyrics) {
-          const lines = mapPlainLines(rec.plainLyrics);
-          if (lines.length > 0) {
-            plainBackup = {
-              lines,
-              source: 'lrclib-plain',
-              status: 'ready',
-            };
-          }
-        }
-      }
-    }
-
-    // Step 3: Clashgram fallback only if still empty (sending required X-Client-ID header)
-    if (!plainBackup && !instrumentalMatch) {
+      // Step 3: Clashgram fallback ONLY if still empty (never overrides verified plain/instrumental)
       try {
         const clashRes = await fetch(
-          `${CLASHGRAM_LYRICS_API}?title=${encodeURIComponent(
-            cleanTitle
-          )}&artist=${encodeURIComponent(primaryArtist)}`,
+          `${CLASHGRAM_LYRICS_API}?title=${encodeURIComponent(cleanTitle)}&artist=${encodeURIComponent(primaryArtist)}`,
           {
-            signal,
+            signal: sharedController.signal,
             headers: { 'X-Client-ID': 'soniq-web-player' },
           }
         );
         if (clashRes.ok) {
-          const clashJson = (await clashRes.json()) as ClashgramResponse;
-          const extracted = extractClashgramLyrics(clashJson);
-          if (extracted.instrumental) {
-            instrumentalMatch = true;
-          } else if (extracted.lines.length > 0) {
-            if (extracted.isSynced) {
-              return commitCache({
-                lines: extracted.lines,
-                source: 'clashgram-synced',
-                status: 'ready',
+          const parsedClash = await readSafeJson(clashRes);
+          if (parsedClash.ok && isPlainObject(parsedClash.value)) {
+            const clashJson = parsedClash.value as ClashgramResponse;
+            const hasClashMeta = Boolean(
+              clashJson.title || clashJson.trackName || clashJson.artist || clashJson.artistName
+            );
+            let clashEligible = true;
+            if (hasClashMeta) {
+              const clashEval = evaluateLyricsCandidate(identity, {
+                provider: identity.provider,
+                trackName: clashJson.trackName ?? clashJson.title ?? '',
+                artistName: clashJson.artistName ?? clashJson.artist ?? '',
+                albumName: clashJson.albumName ?? clashJson.album ?? '',
+                duration: clashJson.duration ?? null,
+                instrumental: Boolean(clashJson.instrumental),
+                hasSyncedLyrics: Boolean(clashJson.syncedLyrics || clashJson.lrc),
+                hasPlainLyrics: Boolean(clashJson.plainLyrics || clashJson.lyrics),
+                sourceKind: 'secondary',
               });
+              clashEligible = clashEval.eligible;
             }
-            plainBackup = {
-              lines: extracted.lines,
-              source: 'clashgram-plain',
-              status: 'ready',
-            };
+            if (clashEligible) {
+              const extracted = extractClashgramLyrics(clashJson);
+              if (extracted.instrumental) {
+                return commitCache({
+                  lines: [],
+                  source: 'instrumental',
+                  status: 'instrumental',
+                });
+              }
+              if (extracted.lines.length > 0) {
+                return commitCache({
+                  lines: extracted.lines,
+                  source: extracted.isSynced ? 'clashgram-synced' : 'clashgram-plain',
+                  status: 'ready',
+                });
+              }
+            }
+          } else {
+            hadProviderFailure = true;
           }
+        } else if (clashRes.status >= 500 || clashRes.status === 429) {
+          hadProviderFailure = true;
         }
       } catch (clashErr) {
         if (isAbortError(clashErr)) {
           throw clashErr;
         }
+        hadProviderFailure = true;
       }
+    } catch (err) {
+      if (isAbortError(err)) {
+        throw err;
+      }
+      hadProviderFailure = true;
     }
-  } catch (err) {
-    if (isAbortError(err)) {
-      throw err;
+
+    if (hadProviderFailure) {
+      return {
+        lines: [],
+        source: 'none',
+        status: 'error',
+        errorMessage: 'Lyrics service temporarily unavailable.',
+      };
     }
-    hadProviderFailure = true;
-  }
 
-  if (plainBackup) {
-    return commitCache(plainBackup);
-  }
-
-  if (instrumentalMatch) {
     return commitCache({
       lines: [],
-      source: 'instrumental',
-      status: 'instrumental',
-    });
-  }
-
-  if (hadProviderFailure) {
-    return {
-      lines: [],
       source: 'none',
-      status: 'error',
-      errorMessage: 'Lyrics service temporarily unavailable.',
-    };
-  }
-
-  return commitCache({
-    lines: [],
-    source: 'none',
-    status: 'empty',
-  });
+      status: 'empty',
+    });
   };
 
-  const promise = runLookup();
-  if (!bypassCache && !signal) {
-    inFlightLookups.set(cacheKey, promise);
-    void promise
-      .finally(() => {
-        if (inFlightLookups.get(cacheKey) === promise) {
-          inFlightLookups.delete(cacheKey);
-        }
-      })
-      .catch(() => {
-        // Prevent unhandled rejection from the cleanup branch; caller receives original promise
-      });
+  const entry: InFlightEntry = {
+    controller: sharedController,
+    promise: null as unknown as Promise<LyricsLookupResult>,
+    subscribers: 0,
+    generation: myKeyGen,
+    globalGeneration: myGlobalGen,
+    settled: false,
+  };
+
+  entry.promise = runLookup();
+
+  const shouldTrackShared = !bypassCache;
+  if (shouldTrackShared) {
+    inFlightLookups.set(cacheKey, entry);
   }
-  return promise;
+
+  void entry.promise
+    .finally(() => {
+      entry.settled = true;
+      if (shouldTrackShared && inFlightLookups.get(cacheKey) === entry) {
+        inFlightLookups.delete(cacheKey);
+      }
+    })
+    .catch(() => {
+      // Prevent unhandled rejection on internal cleanup branch; subscribers receive original error
+    });
+
+  return attachSubscriber(cacheKey, entry, signal);
 }

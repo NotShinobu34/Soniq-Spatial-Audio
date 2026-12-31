@@ -1,13 +1,19 @@
 import type { Track, TrackId } from '../types/soniq';
+import {
+  buildLyricsRecordingIdentity,
+  isMaterialIdentityChange,
+} from './lyricsIdentity';
 
 export const DEFAULT_MAX_UNREFERENCED_TRACKS = 250;
 
 /**
- * F29: Merges incoming tracks into the catalog with deterministic deduplication
- * (both within the incoming batch and against existing entries).
+ * F29 & Phase 12: Merges incoming tracks into the catalog with deterministic
+ * deduplication (both within the incoming batch and against existing entries).
  *
- * - Preserves local ownership (`provider === 'local'`), existing ready/instrumental
- *   lyrics, and decoded `durationSec > 0` when merging fresher remote metadata.
+ * - Preserves local ownership (`provider === 'local'`), decoded `durationSec > 0`,
+ *   and existing ready/instrumental lyrics ONLY when the recording identity
+ *   (title, artist, album, provider, providerTrackId, versionKind, duration within ±2s)
+ *   has NOT materially changed.
  * - Bounds unreferenced transient tracks while NEVER evicting any protected ID
  *   (active track, queue, history, liked songs, library, playlists, studio tracks).
  */
@@ -44,10 +50,6 @@ export function mergeCatalogTracks(
       continue;
     }
 
-    // Merge conservatively: keep valid decoded duration & settled lyrics
-    const keepLyrics =
-      (existing.lyricsStatus === 'ready' || existing.lyricsStatus === 'instrumental') &&
-      raw.lyricsStatus !== 'ready';
     const nextDuration =
       existing.durationSec > 0 && raw.durationSec <= 0
         ? existing.durationSec
@@ -56,14 +58,60 @@ export function mergeCatalogTracks(
         : existing.durationSec;
     const nextAudioUrl = raw.audioUrl ?? existing.audioUrl;
 
+    const existingHasSettledLyrics =
+      existing.lyricsStatus === 'ready' || existing.lyricsStatus === 'instrumental';
+
+    let identityChanged = false;
+    if (existingHasSettledLyrics) {
+      const existingIdentity = buildLyricsRecordingIdentity({
+        trackId: existing.id,
+        title: existing.title,
+        artist: existing.artist,
+        album: existing.album,
+        durationSec: existing.durationSec,
+        provider: existing.provider ?? existing.source,
+        providerTrackId: existing.providerTrackId,
+        versionKind: existing.versionKind,
+      });
+      const incomingIdentity = buildLyricsRecordingIdentity({
+        trackId: raw.id,
+        title: raw.title,
+        artist: raw.artist,
+        album: raw.album,
+        durationSec: nextDuration,
+        provider: raw.provider ?? raw.source,
+        providerTrackId: raw.providerTrackId,
+        versionKind: raw.versionKind,
+      });
+      identityChanged = isMaterialIdentityChange(existingIdentity, incomingIdentity);
+    }
+
+    // Keep settled lyrics ONLY when incoming metadata refers to the same recording
+    const keepLyrics =
+      existingHasSettledLyrics &&
+      !identityChanged &&
+      raw.lyricsStatus !== 'ready';
+
     const merged: Track = {
       ...existing,
       ...raw,
       audioUrl: nextAudioUrl,
       durationSec: nextDuration,
-      lyrics: keepLyrics ? existing.lyrics : raw.lyrics ?? existing.lyrics,
-      lyricsStatus: keepLyrics ? existing.lyricsStatus : raw.lyricsStatus ?? existing.lyricsStatus,
-      lyricsSource: keepLyrics ? existing.lyricsSource : raw.lyricsSource ?? existing.lyricsSource,
+      lyrics: keepLyrics
+        ? existing.lyrics
+        : identityChanged
+        ? raw.lyrics ?? []
+        : raw.lyrics ?? existing.lyrics,
+      lyricsStatus: keepLyrics
+        ? existing.lyricsStatus
+        : identityChanged
+        ? raw.lyricsStatus
+        : raw.lyricsStatus ?? existing.lyricsStatus,
+      lyricsSource: keepLyrics
+        ? existing.lyricsSource
+        : identityChanged
+        ? raw.lyricsSource
+        : raw.lyricsSource ?? existing.lyricsSource,
     };
 
     if (
@@ -71,7 +119,12 @@ export function mergeCatalogTracks(
       merged.durationSec !== existing.durationSec ||
       merged.title !== existing.title ||
       merged.artist !== existing.artist ||
-      merged.artworkUrl !== existing.artworkUrl
+      merged.album !== existing.album ||
+      merged.versionKind !== existing.versionKind ||
+      merged.providerTrackId !== existing.providerTrackId ||
+      merged.artworkUrl !== existing.artworkUrl ||
+      merged.lyricsStatus !== existing.lyricsStatus ||
+      merged.lyricsSource !== existing.lyricsSource
     ) {
       byId.set(raw.id, merged);
       changed = true;

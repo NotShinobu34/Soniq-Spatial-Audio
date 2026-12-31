@@ -2,14 +2,23 @@ import type { PlaybackState, Track } from '../types/soniq';
 import type { PlaybackSnapshot } from './audioEngine';
 
 /**
- * F03 Containment Flag: Real embedded YouTube playback remains disabled for
- * release while the host viewport (212x119 CSS px) is below YouTube's
- * documented 200x200 minimum player size. Independent of catalog access.
+ * F03 Containment Flag: Legacy undocumented YouTube Music (`ytmusic`) embeds
+ * remain permanently disabled. Independent of official YouTube Data API embeds.
  */
 export const YOUTUBE_EMBED_RELEASE_ALLOWED = false as const;
 
+/**
+ * Phase 14.6.1 Official YouTube Embed Flag: Enables the official YouTube
+ * IFrame Player API strictly for `provider === 'youtube'` items when the
+ * actual rendered viewport complies with YouTube's >= 200x200px minimum.
+ */
+export const OFFICIAL_YOUTUBE_EMBED_ENABLED = true as const;
+
 export const YOUTUBE_EMBED_DISABLED_MESSAGE =
   'Embedded YouTube playback is disabled pending minimum player size compliance (200x200px required).';
+
+export const YOUTUBE_VIEWPORT_TOO_SMALL_MESSAGE =
+  'Official YouTube player requires a visible viewport of at least 200x200px. Open on YouTube or widen the player.';
 
 const YT_SCRIPT_SRC = 'https://www.youtube.com/iframe_api';
 const DEFAULT_SCRIPT_TIMEOUT_MS = 10_000;
@@ -145,8 +154,13 @@ export class YouTubePlayerBridge {
     return YouTubePlayerBridge.instance;
   }
 
-  private isEmbedPermitted(): boolean {
-    return YOUTUBE_EMBED_RELEASE_ALLOWED || this.allowSimulatedTransport;
+  private isEmbedPermitted(provider?: Track['provider']): boolean {
+    if (this.allowSimulatedTransport) return true;
+    const effective = provider ?? this.currentTrack?.provider;
+    if (effective === 'youtube') {
+      return OFFICIAL_YOUTUBE_EMBED_ENABLED && this.hasCompliantViewportSize();
+    }
+    return YOUTUBE_EMBED_RELEASE_ALLOWED;
   }
 
   setOnStateChange(cb: ((snap: PlaybackSnapshot) => void) | null): void {
@@ -159,6 +173,20 @@ export class YouTubePlayerBridge {
 
   attachContainer(el: HTMLElement | null): void {
     this.containerEl = el;
+  }
+
+  /**
+   * Verifies that the attached player viewport meets YouTube's official
+   * 200x200px minimum visible embed dimensions.
+   */
+  hasCompliantViewportSize(): boolean {
+    if (!this.containerEl) return false;
+    try {
+      const rect = this.containerEl.getBoundingClientRect();
+      return rect.width >= 200 && rect.height >= 200;
+    } catch {
+      return false;
+    }
   }
 
   private emitState(patch: Partial<PlaybackSnapshot>): void {
@@ -250,9 +278,17 @@ export class YouTubePlayerBridge {
     }
   }
 
-  private loadApi(): Promise<YTNamespace> {
-    if (!this.isEmbedPermitted()) {
-      return Promise.reject(new Error(YOUTUBE_EMBED_DISABLED_MESSAGE));
+  private getEmbedBlockedMessage(provider?: Track['provider']): string {
+    const effective = provider ?? this.currentTrack?.provider;
+    if (effective === 'youtube' && OFFICIAL_YOUTUBE_EMBED_ENABLED) {
+      return YOUTUBE_VIEWPORT_TOO_SMALL_MESSAGE;
+    }
+    return YOUTUBE_EMBED_DISABLED_MESSAGE;
+  }
+
+  private loadApi(provider?: Track['provider']): Promise<YTNamespace> {
+    if (!this.isEmbedPermitted(provider)) {
+      return Promise.reject(new Error(this.getEmbedBlockedMessage(provider)));
     }
     if (this.loadApiImpl) {
       return this.loadApiImpl();
@@ -358,9 +394,9 @@ export class YouTubePlayerBridge {
     }
   }
 
-  private ensurePlayer(): Promise<void> {
-    if (!this.isEmbedPermitted()) {
-      return Promise.reject(new Error(YOUTUBE_EMBED_DISABLED_MESSAGE));
+  private ensurePlayer(provider?: Track['provider']): Promise<void> {
+    if (!this.isEmbedPermitted(provider)) {
+      return Promise.reject(new Error(this.getEmbedBlockedMessage(provider)));
     }
     if (this.player && this.ready) {
       return Promise.resolve();
@@ -371,7 +407,7 @@ export class YouTubePlayerBridge {
 
     const myInitGen = ++this.initGen;
     const promise = (async () => {
-      const YT = await this.loadApi();
+      const YT = await this.loadApi(provider);
       if (!YT || typeof YT.Player !== 'function') {
         throw new Error('YouTube IFrame API namespace is missing Player constructor.');
       }
@@ -578,7 +614,7 @@ export class YouTubePlayerBridge {
     startSec = 0,
     autoplay = true
   ): Promise<void> {
-    if (!this.isEmbedPermitted()) {
+    if (!this.isEmbedPermitted(track.provider)) {
       this.sessionId += 1;
       this.pendingIntent = null;
       this.currentTrack = null;
@@ -590,7 +626,7 @@ export class YouTubePlayerBridge {
         durationSec: track.durationSec,
         bufferedPct: 0,
         isSeekable: false,
-        errorMessage: YOUTUBE_EMBED_DISABLED_MESSAGE,
+        errorMessage: this.getEmbedBlockedMessage(track.provider),
       });
       return;
     }
@@ -631,7 +667,7 @@ export class YouTubePlayerBridge {
 
     try {
       const wasReady = Boolean(this.player && this.ready);
-      await this.ensurePlayer();
+      await this.ensurePlayer(track.provider);
       if (reqSession !== this.sessionId || !this.player) return;
 
       if (wasReady && this.pendingIntent?.sessionId === reqSession) {
@@ -673,12 +709,12 @@ export class YouTubePlayerBridge {
   }
 
   resume(expectedTrackId?: string): boolean {
-    if (!this.isEmbedPermitted()) {
+    if (!this.isEmbedPermitted(this.currentTrack?.provider)) {
       this.emitState({
         state: 'error',
         trackId: expectedTrackId ?? this.currentTrack?.id ?? null,
         isSeekable: false,
-        errorMessage: YOUTUBE_EMBED_DISABLED_MESSAGE,
+        errorMessage: this.getEmbedBlockedMessage(this.currentTrack?.provider),
       });
       return false;
     }
@@ -694,12 +730,12 @@ export class YouTubePlayerBridge {
   }
 
   replayCurrentTrack(): boolean {
-    if (!this.isEmbedPermitted()) {
+    if (!this.isEmbedPermitted(this.currentTrack?.provider)) {
       this.emitState({
         state: 'error',
         trackId: this.currentTrack?.id ?? null,
         isSeekable: false,
-        errorMessage: YOUTUBE_EMBED_DISABLED_MESSAGE,
+        errorMessage: this.getEmbedBlockedMessage(this.currentTrack?.provider),
       });
       return false;
     }
@@ -716,7 +752,7 @@ export class YouTubePlayerBridge {
   }
 
   seek(seconds: number): void {
-    if (!this.isEmbedPermitted()) return;
+    if (!this.isEmbedPermitted(this.currentTrack?.provider)) return;
     if (!this.player || !this.ready || !this.currentTrack) return;
     const dur = Math.max(this.safeGetDuration(), 1);
     const target = Math.max(0, Math.min(seconds, dur));

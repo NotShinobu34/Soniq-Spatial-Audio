@@ -20,6 +20,7 @@ import {
   type SpatialPosition,
 } from './lib/audioEngine';
 import { canCrossfadeTracks } from './lib/audioCapabilities';
+import { classifyPlaybackAvailability } from './lib/providerArchitecture';
 import {
   extractDominantAccent,
   interpolateDynamicAccentCss,
@@ -30,6 +31,10 @@ import {
   buildLyricsCacheKey,
   clearLyricsCacheForTrack,
 } from './lib/lyricsService';
+import {
+  buildLyricsRecordingIdentity,
+  buildRecordingIdentitySignature,
+} from './lib/lyricsIdentity';
 import {
   isExternalArtworkAllowed,
   isExternalEnrichmentAllowed,
@@ -420,6 +425,7 @@ export default function App() {
   const noticeTimerRef = useRef<number | null>(null);
   const playRequestIdRef = useRef<number>(0);
   const lyricsRequestIdRef = useRef<number>(0);
+  const lyricsIdentityByTrackRef = useRef<Map<string, string>>(new Map());
   const lastEndedReqIdRef = useRef<number>(-1);
   const queueStateRef = useRef<QueueState>(queueState);
   queueStateRef.current = queueState;
@@ -452,12 +458,21 @@ export default function App() {
   const tracksByIdRef = useRef(tracksById);
   tracksByIdRef.current = tracksById;
 
-  const isPlayableTrack = (t: Track | undefined): boolean =>
-    Boolean(
-      t &&
-        !t.isDemo &&
-        (Boolean(t.audioUrl) || (t.provider === 'ytmusic' && Boolean(t.videoId)))
-    );
+  const isYouTubeProvider = (p: string | undefined): boolean =>
+    p === 'ytmusic' || p === 'youtube';
+
+  const isPlayableTrack = (t: Track | undefined): boolean => {
+    if (!t || t.isDemo) return false;
+    const avail = classifyPlaybackAvailability(t);
+    if (
+      avail === 'metadata-only' ||
+      avail === 'subscription-required' ||
+      avail === 'unavailable'
+    ) {
+      return false;
+    }
+    return Boolean(t.audioUrl) || (isYouTubeProvider(t.provider) && Boolean(t.videoId));
+  };
 
   const isTrackIdPlayable = useCallback(
     (id: TrackId): boolean => isPlayableTrack(tracksByIdRef.current.get(id)),
@@ -594,7 +609,7 @@ export default function App() {
   }, [registerTracks]);
 
   // Fetch verified lyrics on track change (LRCLIB exact -> LRCLIB search -> Clashgram)
-  // F21: Retry tick is strictly scoped per trackId so retrying A never bypasses cache for B.
+  // F21 & Phase 12: Retry tick and cache key are scoped to the full recording identity.
   const handleRetryLyrics = useCallback(() => {
     if (!activeTrack) return;
     // F04 Privacy Guard: never retry remote lyrics lookup for local/unclassified tracks
@@ -603,11 +618,17 @@ export default function App() {
       return;
     }
     const targetId = activeTrack.id;
+    lyricsIdentityByTrackRef.current.delete(targetId);
     clearLyricsCacheForTrack(
       buildLyricsCacheKey({
         trackId: targetId,
         title: activeTrack.title,
         artist: activeTrack.artist,
+        album: activeTrack.album,
+        durationSec: activeTrack.durationSec,
+        provider: activeTrack.provider ?? activeTrack.source,
+        providerTrackId: activeTrack.providerTrackId,
+        versionKind: activeTrack.versionKind,
       })
     );
     const resetTrack = (list: Track[]) =>
@@ -625,24 +646,52 @@ export default function App() {
     }));
   }, [activeTrack]);
 
-  // F21: Stable primitive keys prevent mutable activeTrack object patches from re-triggering fetches.
+  // F21 & Phase 12: Stable primitive keys prevent mutable activeTrack patches from
+  // re-triggering fetches while still revalidating on material identity changes.
   const activeLyricsTrackId = activeTrack?.id ?? null;
   const activeLyricsTitle = activeTrack?.title ?? '';
   const activeLyricsArtist = activeTrack?.artist ?? '';
   const activeLyricsAlbum = activeTrack?.album ?? '';
   const activeLyricsDuration = activeTrack?.durationSec ?? 0;
   const activeLyricsProvider = activeTrack?.provider;
+  const activeLyricsProviderTrackId = activeTrack?.providerTrackId;
+  const activeLyricsVersionKind = activeTrack?.versionKind;
   const activeLyricsSource = activeTrack?.source;
   const activeLyricsAudioUrl = activeTrack?.audioUrl;
   const activeLyricsIsDemo = activeTrack?.isDemo;
   const activeLyricsStatus = activeTrack?.lyricsStatus;
+  const activeLyricsIdentityKey = useMemo(() => {
+    if (!activeLyricsTrackId) return '';
+    return buildRecordingIdentitySignature(
+      buildLyricsRecordingIdentity({
+        trackId: activeLyricsTrackId,
+        title: activeLyricsTitle,
+        artist: activeLyricsArtist,
+        album: activeLyricsAlbum,
+        durationSec: activeLyricsDuration,
+        provider: activeLyricsProvider ?? activeLyricsSource,
+        providerTrackId: activeLyricsProviderTrackId,
+        versionKind: activeLyricsVersionKind,
+      })
+    );
+  }, [
+    activeLyricsTrackId,
+    activeLyricsTitle,
+    activeLyricsArtist,
+    activeLyricsAlbum,
+    activeLyricsDuration,
+    activeLyricsProvider,
+    activeLyricsSource,
+    activeLyricsProviderTrackId,
+    activeLyricsVersionKind,
+  ]);
   const activeRetryTick =
     activeLyricsTrackId && lyricsRetryTarget?.trackId === activeLyricsTrackId
       ? lyricsRetryTarget.tick
       : 0;
 
   useEffect(() => {
-    // Invalidate any prior in-flight lyrics lookup when selection changes
+    // Invalidate any prior in-flight lyrics lookup when selection or recording identity changes
     const reqId = ++lyricsRequestIdRef.current;
 
     if (!activeLyricsTrackId) {
@@ -662,20 +711,57 @@ export default function App() {
       setLyricsLoading(false);
       return;
     }
-    // F21: Treat ready, instrumental, empty, AND error as settled states (no auto-retry loops).
+
+    const identityMap = lyricsIdentityByTrackRef.current;
+    const prevIdentityKey = identityMap.get(activeLyricsTrackId);
+    const identityChanged = Boolean(prevIdentityKey && prevIdentityKey !== activeLyricsIdentityKey);
+
+    // F21: Treat ready, instrumental, empty, AND error as settled states (no auto-retry loops),
+    // unless recording identity materially changed (album, version, title, artist, provider, duration > 2s).
     if (
-      activeLyricsStatus === 'ready' ||
-      activeLyricsStatus === 'instrumental' ||
-      activeLyricsStatus === 'empty' ||
-      activeLyricsStatus === 'error'
+      !identityChanged &&
+      activeRetryTick === 0 &&
+      (activeLyricsStatus === 'ready' ||
+        activeLyricsStatus === 'instrumental' ||
+        activeLyricsStatus === 'empty' ||
+        activeLyricsStatus === 'error')
     ) {
+      if (!prevIdentityKey) {
+        if (identityMap.size >= 250) {
+          const oldest = identityMap.keys().next().value;
+          if (oldest) identityMap.delete(oldest);
+        }
+        identityMap.set(activeLyricsTrackId, activeLyricsIdentityKey);
+      }
       setLyricsLoading(false);
+      return;
+    }
+
+    const targetId = activeLyricsTrackId;
+    const requestIdentityKey = activeLyricsIdentityKey;
+
+    if (identityChanged) {
+      if (identityMap.size >= 250 && !identityMap.has(targetId)) {
+        const oldest = identityMap.keys().next().value;
+        if (oldest) identityMap.delete(oldest);
+      }
+      identityMap.set(targetId, requestIdentityKey);
+      const clearStale = (list: Track[]) =>
+        list.map((t) =>
+          t.id === targetId
+            ? { ...t, lyrics: [], lyricsSource: undefined, lyricsStatus: 'loading' as const }
+            : t
+        );
+      setCatalogTracks(clearStale);
+      setTrendingTracks(clearStale);
+      setLocalTracks(clearStale);
+      // Let the immediate re-render with cleared status kick off the single fresh fetch
+      setLyricsLoading(true);
       return;
     }
 
     const controller = new AbortController();
     setLyricsLoading(true);
-    const targetId = activeLyricsTrackId;
     const isExplicitRetry = activeRetryTick > 0;
     if (isExplicitRetry) {
       // Consume the retry flag immediately so unrelated re-renders never bypass cache again
@@ -684,6 +770,26 @@ export default function App() {
       );
     }
 
+    if (identityMap.size >= 250 && !identityMap.has(targetId)) {
+      const oldest = identityMap.keys().next().value;
+      if (oldest) identityMap.delete(oldest);
+    }
+    identityMap.set(targetId, requestIdentityKey);
+
+    const matchesCurrentTrackIdentity = (t: Track): boolean =>
+      buildRecordingIdentitySignature(
+        buildLyricsRecordingIdentity({
+          trackId: t.id,
+          title: t.title,
+          artist: t.artist,
+          album: t.album,
+          durationSec: t.durationSec,
+          provider: t.provider ?? t.source,
+          providerTrackId: t.providerTrackId,
+          versionKind: t.versionKind,
+        })
+      ) === requestIdentityKey;
+
     fetchSyncedLyrics({
       trackId: targetId,
       title: activeLyricsTitle,
@@ -691,6 +797,8 @@ export default function App() {
       album: activeLyricsAlbum,
       durationSec: activeLyricsDuration,
       provider: activeLyricsProvider,
+      providerTrackId: activeLyricsProviderTrackId,
+      versionKind: activeLyricsVersionKind,
       source: activeLyricsSource,
       audioUrl: activeLyricsAudioUrl,
       isDemo: activeLyricsIsDemo,
@@ -702,7 +810,7 @@ export default function App() {
 
         const patchTrack = (list: Track[]) =>
           list.map((t) =>
-            t.id === targetId
+            t.id === targetId && matchesCurrentTrackIdentity(t)
               ? {
                   ...t,
                   lyrics: result.lines,
@@ -720,7 +828,7 @@ export default function App() {
         if (controller.signal.aborted || lyricsRequestIdRef.current !== reqId) return;
         const patchErr = (list: Track[]) =>
           list.map((t) =>
-            t.id === targetId
+            t.id === targetId && matchesCurrentTrackIdentity(t)
               ? { ...t, lyrics: [], lyricsSource: 'none' as const, lyricsStatus: 'error' as const }
               : t
           );
@@ -742,10 +850,13 @@ export default function App() {
     activeLyricsAlbum,
     activeLyricsDuration,
     activeLyricsProvider,
+    activeLyricsProviderTrackId,
+    activeLyricsVersionKind,
     activeLyricsSource,
     activeLyricsAudioUrl,
     activeLyricsIsDemo,
     activeLyricsStatus,
+    activeLyricsIdentityKey,
     activeRetryTick,
   ]);
 
@@ -1063,6 +1174,24 @@ export default function App() {
       autoPlay = true,
       queueCommitOpts?: CommitOptions
     ) => {
+      // F44: Enforce central playback availability BEFORE stopping active playback
+      // or mutating activeTrackId / queue state.
+      const availability = classifyPlaybackAvailability(track);
+      if (
+        availability === 'metadata-only' ||
+        availability === 'subscription-required' ||
+        availability === 'unavailable'
+      ) {
+        showNotice(
+          availability === 'metadata-only'
+            ? `"${track.title}" is metadata-only (no authorized audio stream available).`
+            : availability === 'subscription-required'
+            ? `"${track.title}" requires an authorized subscription to play.`
+            : `"${track.title}" has no playable audio source right now.`
+        );
+        return;
+      }
+
       // F08: Advance request generation before ANY early return (incl. local files)
       const reqId = ++playRequestIdRef.current;
       const expectedTrackId = track.id;
@@ -1075,7 +1204,7 @@ export default function App() {
       setActiveTrackId(track.id);
       savePlaybackRecovery(track, startAtSec);
 
-      if (track.provider === 'ytmusic') {
+      if (isYouTubeProvider(track.provider)) {
         // F08/F09: Stop (not pause) prior Web Audio deck & demo synth so stale clock/audio never leaks
         audioEngine.stopDemoSynth(false);
         setDemoMode('off');
@@ -1169,7 +1298,7 @@ export default function App() {
   // Subscribe to native media + YouTube player event state machines
   useEffect(() => {
     audioEngine.setOnStateChange((snapshot) => {
-      if (activeTrack?.provider === 'ytmusic') return;
+      if (isYouTubeProvider(activeTrack?.provider)) return;
       bufferedPctRef.current = snapshot.bufferedPct;
       if (!audioEngine.isLoadedForTrack(activeTrackId ?? '') && !snapshot.trackId) {
         if (snapshot.state === 'idle' && recoveryResumeSec !== null) {
@@ -1180,7 +1309,7 @@ export default function App() {
     });
 
     youtubePlayerBridge.setOnStateChange((snapshot) => {
-      if (activeTrack?.provider !== 'ytmusic') return;
+      if (!isYouTubeProvider(activeTrack?.provider)) return;
       bufferedPctRef.current = snapshot.bufferedPct;
       if (snapshot.durationSec > 0 && snapshot.trackId) {
         const rounded = Math.max(1, Math.round(snapshot.durationSec));
@@ -1266,7 +1395,7 @@ export default function App() {
     lastEndedReqIdRef.current = currentGen;
 
     if (repeat === 'one') {
-      if (activeTrack.provider === 'ytmusic') {
+      if (isYouTubeProvider(activeTrack.provider)) {
         youtubePlayerBridge.replayCurrentTrack();
       } else {
         audioEngine.replayCurrentTrack();
@@ -1396,7 +1525,7 @@ export default function App() {
     const tick = () => {
       const nextTime = getActivePlaybackTimeSec(activeTrack, playbackTimeRef.current);
       playbackTimeRef.current = nextTime;
-      if (activeTrack.provider === 'ytmusic') {
+      if (activeTrack.provider === 'ytmusic' || activeTrack.provider === 'youtube') {
         bufferedPctRef.current = youtubePlayerBridge.getBufferedPct();
       } else if (maybeTriggerAutomix(nextTime)) {
         return;
@@ -1421,7 +1550,7 @@ export default function App() {
     playRequestIdRef.current += 1;
     const exactTime = resolveRecoveryTimeSec(activeTrack, playbackTimeRef.current);
     playbackTimeRef.current = exactTime;
-    if (activeTrack?.provider === 'ytmusic') {
+    if (isYouTubeProvider(activeTrack?.provider)) {
       youtubePlayerBridge.pause();
     } else {
       audioEngine.pause();
@@ -1434,7 +1563,7 @@ export default function App() {
     if (!activeTrack) return;
     setRecoveryResumeSec(null);
 
-    if (activeTrack.provider === 'ytmusic') {
+    if (isYouTubeProvider(activeTrack.provider)) {
       if (youtubePlayerBridge.isLoadedForTrack(activeTrack.id)) {
         youtubePlayerBridge.resume(activeTrack.id);
         return;
@@ -1475,7 +1604,7 @@ export default function App() {
     }
 
     if (playbackState === 'ended') {
-      if (activeTrack.provider === 'ytmusic') {
+      if (isYouTubeProvider(activeTrack.provider)) {
         if (!youtubePlayerBridge.replayCurrentTrack()) {
           loadTrack(activeTrack, 0, true);
         }
@@ -1509,7 +1638,7 @@ export default function App() {
     if (!activeTrack) return;
     playbackTimeRef.current = 0;
     setSeekVersion((v) => v + 1);
-    if (activeTrack.provider === 'ytmusic') {
+    if (isYouTubeProvider(activeTrack.provider)) {
       if (!youtubePlayerBridge.replayCurrentTrack()) {
         loadTrack(activeTrack, 0, true);
       }
@@ -1539,7 +1668,7 @@ export default function App() {
         return;
       }
       const isAlreadyLoaded =
-        chosen.provider === 'ytmusic'
+        isYouTubeProvider(chosen.provider)
           ? youtubePlayerBridge.isLoadedForTrack(id)
           : audioEngine.isLoadedForTrack(id);
       // Same track already loaded -> toggle pause/resume cleanly instead of restarting at 0:00
@@ -1756,14 +1885,14 @@ export default function App() {
     (nextSec: number) => {
       if (!activeTrack) return;
       const dur =
-        activeTrack.provider === 'ytmusic'
+        isYouTubeProvider(activeTrack.provider)
           ? Math.max(youtubePlayerBridge.getDurationSec(), activeTrack.durationSec, 1)
           : Math.max(activeTrack.durationSec, 1);
       const clamped = Math.max(0, Math.min(nextSec, dur));
       playbackTimeRef.current = clamped;
       setRecoveryResumeSec(null);
 
-      if (activeTrack.provider === 'ytmusic') {
+      if (isYouTubeProvider(activeTrack.provider)) {
         if (youtubePlayerBridge.isLoadedForTrack(activeTrack.id)) {
           youtubePlayerBridge.seek(clamped);
         } else {
@@ -2222,7 +2351,7 @@ export default function App() {
       {/* Persistent Visible Official YouTube IFrame Viewport (never unmounts mid-track) */}
       <YouTubeMiniViewport
         activeTrack={activeTrack}
-        visible={appMode === 'player' || activeTrack?.provider === 'ytmusic'}
+        visible={appMode === 'player'}
       />
       </div>
     </>

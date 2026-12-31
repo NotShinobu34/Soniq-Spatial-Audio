@@ -13,9 +13,27 @@ import type {
 } from '../types/soniq';
 import {
   audiusProviderAdapter,
+  browseAudiusEntity,
   normalizeSearchText,
   scoreSearchTrack,
+  searchAudiusArtists,
+  searchAudiusCollections,
+  searchAudiusTracksPaginated,
 } from './musicService';
+import {
+  defaultPaginationManager,
+  dedupeCatalogTracksConservative,
+  inferEntityProvider,
+} from './providerArchitecture';
+import {
+  searchMusicBrainzAlbums,
+  searchMusicBrainzArtists,
+  searchMusicBrainzRecordings,
+} from './musicBrainzProvider';
+import {
+  mapOfficialYouTubeVideoToTrack,
+  searchOfficialYouTube,
+} from './youtubeOfficialProvider';
 import {
   buildEntityCacheKey,
   buildSearchCacheKey,
@@ -32,7 +50,7 @@ export interface ProviderSearchParams {
 }
 
 export interface SearchCatalogProvider {
-  readonly id: 'ytmusic' | 'audius';
+  readonly id: 'ytmusic' | 'youtube' | 'audius' | 'musicbrainz';
   readonly label: string;
   readonly priority: number;
   suggest(
@@ -627,6 +645,16 @@ export const ytMusicSearchProvider: SearchCatalogProvider = {
   },
 };
 
+const AUDIUS_DEFAULT_PAGE_SIZE = 20;
+
+function parseAudiusOffsetCursor(cursor: string | null | undefined): number | null {
+  if (!cursor) return 0;
+  const m = /^audius:off:(\d+)$/.exec(cursor.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
 export const audiusSearchProvider: SearchCatalogProvider = {
   id: 'audius',
   label: 'Audius Open Audio',
@@ -665,9 +693,14 @@ export const audiusSearchProvider: SearchCatalogProvider = {
   async search({
     query,
     type,
+    cursor,
+    region = 'IN',
     signal,
   }): Promise<SearchCatalogResponse> {
-    if (type === 'album' || type === 'artist' || type === 'playlist' || type === 'video') {
+    const locale = normalizeLocaleCode('en');
+
+    // Video search is genuinely unsupported by Audius (never return false 'ok')
+    if (type === 'video') {
       return {
         query,
         type,
@@ -679,18 +712,167 @@ export const audiusSearchProvider: SearchCatalogProvider = {
         topResult: null,
         hasMore: false,
         nextCursor: null,
-        providerStatus: { ytmusic: 'skipped', audius: 'ok' },
+        providerStatus: {
+          ytmusic: 'skipped',
+          audius: 'unsupported',
+          audiusError: 'Audius does not support video search.',
+        },
       };
     }
 
-    const { tracks, error } = await audiusProviderAdapter.searchTracks(query, {
-      limit: 16,
+    // Validate continuation cursor binding against query/type/region/locale
+    if (cursor) {
+      const valid = defaultPaginationManager.validateCursor({
+        provider: 'audius',
+        query,
+        type,
+        region,
+        locale,
+        cursor,
+      });
+      if (!valid) {
+        return {
+          query,
+          type,
+          songs: [],
+          videos: [],
+          artists: [],
+          albums: [],
+          playlists: [],
+          topResult: null,
+          hasMore: false,
+          nextCursor: null,
+          providerStatus: {
+            ytmusic: 'skipped',
+            audius: 'error',
+            audiusError: 'Pagination cursor expired or mismatched. Restart search from page 1.',
+          },
+        };
+      }
+    }
+
+    const offset = parseAudiusOffsetCursor(cursor);
+    if (offset === null) {
+      return {
+        query,
+        type,
+        songs: [],
+        videos: [],
+        artists: [],
+        albums: [],
+        playlists: [],
+        topResult: null,
+        hasMore: false,
+        nextCursor: null,
+        providerStatus: {
+          ytmusic: 'skipped',
+          audius: 'error',
+          audiusError: 'Invalid Audius pagination cursor.',
+        },
+      };
+    }
+
+    // Real entity-specific searches on Audius REST API
+    if (type === 'artist') {
+      const res = await searchAudiusArtists(query, {
+        limit: AUDIUS_DEFAULT_PAGE_SIZE,
+        offset,
+        signal,
+      });
+      const candidateNext = res.hasMore && res.nextOffset !== null ? `audius:off:${res.nextOffset}` : null;
+      const { acceptedNextCursor } = defaultPaginationManager.recordPage({
+        provider: 'audius',
+        query,
+        type,
+        region,
+        locale,
+        cursorUsed: cursor ?? null,
+        nextCursor: candidateNext,
+        itemIds: res.items.map((a) => a.id),
+      });
+      return {
+        query,
+        type,
+        songs: [],
+        videos: [],
+        artists: res.items,
+        albums: [],
+        playlists: [],
+        topResult: res.items[0] ? { kind: 'artist', entity: res.items[0] } : null,
+        hasMore: acceptedNextCursor !== null,
+        nextCursor: acceptedNextCursor,
+        providerStatus: {
+          ytmusic: 'skipped',
+          audius: res.error ? 'error' : 'ok',
+          audiusError: res.error,
+        },
+      };
+    }
+
+    if (type === 'album' || type === 'playlist') {
+      const res = await searchAudiusCollections(query, type, {
+        limit: AUDIUS_DEFAULT_PAGE_SIZE,
+        offset,
+        signal,
+      });
+      const candidateNext = res.hasMore && res.nextOffset !== null ? `audius:off:${res.nextOffset}` : null;
+      const { acceptedNextCursor } = defaultPaginationManager.recordPage({
+        provider: 'audius',
+        query,
+        type,
+        region,
+        locale,
+        cursorUsed: cursor ?? null,
+        nextCursor: candidateNext,
+        itemIds: res.items.map((c) => c.id),
+      });
+      const albums = type === 'album' ? (res.items as CatalogAlbum[]) : [];
+      const playlists = type === 'playlist' ? (res.items as CatalogPlaylist[]) : [];
+      return {
+        query,
+        type,
+        songs: [],
+        videos: [],
+        artists: [],
+        albums,
+        playlists,
+        topResult:
+          type === 'album' && albums[0]
+            ? { kind: 'album', entity: albums[0] }
+            : type === 'playlist' && playlists[0]
+            ? { kind: 'playlist', entity: playlists[0] }
+            : null,
+        hasMore: acceptedNextCursor !== null,
+        nextCursor: acceptedNextCursor,
+        providerStatus: {
+          ytmusic: 'skipped',
+          audius: res.error ? 'error' : 'ok',
+          audiusError: res.error,
+        },
+      };
+    }
+
+    // Songs & All: real offset-paginated Audius search (no 16-track ceiling)
+    const res = await searchAudiusTracksPaginated(query, {
+      limit: AUDIUS_DEFAULT_PAGE_SIZE,
+      offset,
       signal,
     });
-    const normalized = tracks.map((t) => ({
+    const normalized = res.items.map((t) => ({
       ...t,
       versionKind: classifyVersionKind(t.title, t.album),
     }));
+    const candidateNext = res.hasMore && res.nextOffset !== null ? `audius:off:${res.nextOffset}` : null;
+    const { acceptedNextCursor } = defaultPaginationManager.recordPage({
+      provider: 'audius',
+      query,
+      type,
+      region,
+      locale,
+      cursorUsed: cursor ?? null,
+      nextCursor: candidateNext,
+      itemIds: normalized.map((t) => t.id),
+    });
 
     return {
       query,
@@ -703,13 +885,226 @@ export const audiusSearchProvider: SearchCatalogProvider = {
       topResult: normalized[0]
         ? { kind: 'track', track: normalized[0] }
         : null,
+      hasMore: acceptedNextCursor !== null,
+      nextCursor: acceptedNextCursor,
+      providerStatus: {
+        ytmusic: 'skipped',
+        audius: res.error ? 'error' : 'ok',
+        audiusError: res.error,
+      },
+    };
+  },
+
+  async browseEntity(
+    kind: 'artist' | 'album' | 'playlist',
+    id: string,
+    _region: string,
+    signal?: AbortSignal
+  ): Promise<CatalogEntityDetailsResponse> {
+    return browseAudiusEntity(kind, id, signal);
+  },
+};
+
+export const musicBrainzSearchProvider: SearchCatalogProvider = {
+  id: 'musicbrainz',
+  label: 'MusicBrainz WS/2 (Metadata Only)',
+  priority: 3,
+
+  async suggest(query: string): Promise<SearchSuggestionsResponse> {
+    return {
+      query,
+      queries: [],
+      entities: [],
+      provider: 'fallback',
+      error: null,
+    };
+  },
+
+  async search({ query, type, signal }): Promise<SearchCatalogResponse> {
+    if (type === 'video' || type === 'playlist') {
+      return {
+        query,
+        type,
+        songs: [],
+        metadataOnlySongs: [],
+        videos: [],
+        artists: [],
+        albums: [],
+        playlists: [],
+        topResult: null,
+        hasMore: false,
+        nextCursor: null,
+        providerStatus: {
+          ytmusic: 'skipped',
+          audius: 'skipped',
+          musicbrainz: 'unsupported',
+          musicbrainzError: `MusicBrainz does not support ${type} search.`,
+        },
+      };
+    }
+
+    if (type === 'artist') {
+      const res = await searchMusicBrainzArtists(query, { limit: 10, signal });
+      return {
+        query,
+        type,
+        songs: [],
+        metadataOnlySongs: [],
+        videos: [],
+        artists: res.items,
+        albums: [],
+        playlists: [],
+        topResult: res.items[0] ? { kind: 'artist', entity: res.items[0] } : null,
+        hasMore: false,
+        nextCursor: null,
+        providerStatus: {
+          ytmusic: 'skipped',
+          audius: 'skipped',
+          musicbrainz: res.status === 'rate_limited' ? 'rate_limited' : res.error ? 'error' : 'ok',
+          musicbrainzError: res.error,
+        },
+      };
+    }
+
+    if (type === 'album') {
+      const res = await searchMusicBrainzAlbums(query, { limit: 10, signal });
+      return {
+        query,
+        type,
+        songs: [],
+        metadataOnlySongs: [],
+        videos: [],
+        artists: [],
+        albums: res.items,
+        playlists: [],
+        topResult: res.items[0] ? { kind: 'album', entity: res.items[0] } : null,
+        hasMore: false,
+        nextCursor: null,
+        providerStatus: {
+          ytmusic: 'skipped',
+          audius: 'skipped',
+          musicbrainz: res.status === 'rate_limited' ? 'rate_limited' : res.error ? 'error' : 'ok',
+          musicbrainzError: res.error,
+        },
+      };
+    }
+
+    const res = await searchMusicBrainzRecordings(query, { limit: 10, signal });
+    return {
+      query,
+      type,
+      // Strictly keep metadata-only discoveries OUT of playable `songs` rows
+      songs: [],
+      metadataOnlySongs: res.items,
+      videos: [],
+      artists: [],
+      albums: [],
+      playlists: [],
+      topResult: null,
       hasMore: false,
       nextCursor: null,
       providerStatus: {
         ytmusic: 'skipped',
-        audius: error ? 'error' : 'ok',
-        audiusError: error,
+        audius: 'skipped',
+        musicbrainz: res.status === 'rate_limited' ? 'rate_limited' : res.error ? 'error' : 'ok',
+        musicbrainzError: res.error,
       },
+    };
+  },
+};
+
+export const officialYouTubeSearchProvider: SearchCatalogProvider = {
+  id: 'youtube',
+  label: 'YouTube Data API v3 (Official)',
+  priority: 4,
+
+  // Preserve daily search.list quota: never auto-query YouTube while typing.
+  async suggest(query: string): Promise<SearchSuggestionsResponse> {
+    return {
+      query,
+      queries: [],
+      entities: [],
+      provider: 'fallback',
+      error: null,
+    };
+  },
+
+  async search({ query, type, cursor, region = 'IN', signal }): Promise<SearchCatalogResponse> {
+    if (type === 'album') {
+      return {
+        query,
+        type,
+        songs: [],
+        videos: [],
+        artists: [],
+        albums: [],
+        playlists: [],
+        topResult: null,
+        hasMore: false,
+        nextCursor: null,
+        providerStatus: {
+          ytmusic: 'skipped',
+          audius: 'skipped',
+        },
+      };
+    }
+
+    const ytType: 'video' | 'channel' | 'playlist' =
+      type === 'artist' ? 'channel' : type === 'playlist' ? 'playlist' : 'video';
+    const res = await searchOfficialYouTube({
+      query,
+      type: ytType,
+      region,
+      pageToken: cursor ?? null,
+      musicOnly: type === 'song',
+      signal,
+    });
+
+    const mappedVideos = res.videos.map(mapOfficialYouTubeVideoToTrack);
+    const artists: CatalogArtist[] = res.channels.map((ch) => ({
+      id: `youtube-ch-${ch.channelId}`,
+      kind: 'artist',
+      provider: 'ytmusic',
+      browseId: ch.channelId,
+      name: ch.title,
+      subtitle: 'YouTube Channel',
+      artworkUrl: ch.thumbnailUrl,
+      permalinkUrl: ch.channelUrl,
+    }));
+    const playlists: CatalogPlaylist[] = res.playlists.map((pl) => ({
+      id: `youtube-pl-${pl.playlistId}`,
+      kind: 'playlist',
+      provider: 'ytmusic',
+      browseId: pl.playlistId,
+      title: pl.title,
+      author: pl.channelTitle,
+      subtitle: pl.channelTitle ? `YouTube Playlist · ${pl.channelTitle}` : 'YouTube Playlist',
+      artworkUrl: pl.thumbnailUrl,
+      permalinkUrl: pl.playlistUrl,
+    }));
+
+    return {
+      query,
+      type,
+      songs: [],
+      videos: mappedVideos,
+      artists,
+      albums: [],
+      playlists,
+      topResult: mappedVideos[0]
+        ? { kind: 'track', track: mappedVideos[0] }
+        : artists[0]
+        ? { kind: 'artist', entity: artists[0] }
+        : playlists[0]
+        ? { kind: 'playlist', entity: playlists[0] }
+        : null,
+      hasMore: Boolean(res.nextPageToken),
+      nextCursor: res.nextPageToken,
+      providerStatus: {
+        ytmusic: 'skipped',
+        audius: 'skipped',
+      },
+      cached: Boolean(res.cached),
     };
   },
 };
@@ -717,6 +1112,8 @@ export const audiusSearchProvider: SearchCatalogProvider = {
 const providerRegistry: SearchCatalogProvider[] = [
   ytMusicSearchProvider,
   audiusSearchProvider,
+  musicBrainzSearchProvider,
+  officialYouTubeSearchProvider,
 ];
 
 export function registerSearchProvider(provider: SearchCatalogProvider): void {
@@ -793,6 +1190,13 @@ export async function unifiedCatalogSearch(
   }
 
   if (cursor) {
+    // Route Audius continuation cursors to Audius provider (even in `all` scope when YT is disabled)
+    if (cursor.startsWith('audius:off:')) {
+      if (scope === 'ytmusic') {
+        return disabledYtSearchResponse(type);
+      }
+      return audiusSearchProvider.search({ query, type, cursor, region, signal });
+    }
     if (scope === 'audius' || !YTMUSIC_CATALOG_ENABLED) {
       return {
         query: '',
@@ -830,14 +1234,56 @@ export async function unifiedCatalogSearch(
   }
 
   if (!YTMUSIC_CATALOG_ENABLED) {
-    const audiusRes = await audiusSearchProvider.search({ query, type, region, signal });
+    // F41: Execute Audius (playable) and MusicBrainz (metadata-only) in parallel.
+    // Failure/throttling in MusicBrainz NEVER drops or blocks healthy Audius results.
+    const [audiusSettled, mbSettled] = await Promise.allSettled([
+      audiusSearchProvider.search({ query, type, region, signal }),
+      musicBrainzSearchProvider.search({ query, type, region, signal }),
+    ]);
+
+    const audiusRes: SearchCatalogResponse =
+      audiusSettled.status === 'fulfilled'
+        ? audiusSettled.value
+        : {
+            query,
+            type,
+            songs: [],
+            videos: [],
+            artists: [],
+            albums: [],
+            playlists: [],
+            topResult: null,
+            hasMore: false,
+            nextCursor: null,
+            providerStatus: {
+              ytmusic: 'skipped',
+              audius: 'error',
+              audiusError: 'Audius search failed.',
+            },
+          };
+
+    const mbRes: SearchCatalogResponse | null =
+      mbSettled.status === 'fulfilled' ? mbSettled.value : null;
+
+    const dedupedPlayable = dedupeCatalogTracksConservative(audiusRes.songs);
+    const dedupedMetaOnly = dedupeCatalogTracksConservative([
+      ...dedupedPlayable,
+      ...(mbRes?.metadataOnlySongs ?? []),
+    ]).filter((t) => t.provider === 'musicbrainz');
+
     return {
       ...audiusRes,
+      songs: dedupedPlayable,
+      metadataOnlySongs: dedupedMetaOnly,
+      artists: [...audiusRes.artists, ...(mbRes?.artists ?? [])],
+      albums: [...audiusRes.albums, ...(mbRes?.albums ?? [])],
       providerStatus: {
         ytmusic: 'skipped',
         audius: audiusRes.providerStatus.audius,
+        musicbrainz: mbRes?.providerStatus.musicbrainz ?? 'error',
         ytmusicError: YTMUSIC_CATALOG_DISABLED_MESSAGE,
         audiusError: audiusRes.providerStatus.audiusError,
+        musicbrainzError: mbRes?.providerStatus.musicbrainzError ?? null,
       },
     };
   }
@@ -959,22 +1405,66 @@ export async function unifiedCatalogSearch(
 export async function browseCatalogEntity(
   kind: 'artist' | 'album' | 'playlist',
   browseId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  explicitProvider?: 'ytmusic' | 'audius' | 'musicbrainz'
 ): Promise<CatalogEntityDetailsResponse> {
-  if (!ytMusicSearchProvider.browseEntity) {
+  const provider = inferEntityProvider(browseId, explicitProvider);
+
+  if (provider === 'audius') {
+    if (!audiusSearchProvider.browseEntity) {
+      return {
+        kind,
+        id: browseId,
+        title: browseId,
+        subtitle: '',
+        tracks: [],
+        error: 'Audius entity browsing is unavailable.',
+      };
+    }
+    return audiusSearchProvider.browseEntity(
+      kind,
+      browseId,
+      detectClientRegion(browseId),
+      signal
+    );
+  }
+
+  if (provider === 'musicbrainz') {
     return {
       kind,
       id: browseId,
       title: browseId,
-      subtitle: '',
+      subtitle: 'Metadata Only',
       tracks: [],
-      error: 'Entity browsing unavailable.',
+      error: 'MusicBrainz provides metadata discovery only; entity track playback is unsupported.',
     };
   }
-  return ytMusicSearchProvider.browseEntity(
+
+  if (provider === 'ytmusic') {
+    if (!ytMusicSearchProvider.browseEntity) {
+      return {
+        kind,
+        id: browseId,
+        title: browseId,
+        subtitle: '',
+        tracks: [],
+        error: 'Entity browsing unavailable.',
+      };
+    }
+    return ytMusicSearchProvider.browseEntity(
+      kind,
+      browseId,
+      detectClientRegion(browseId),
+      signal
+    );
+  }
+
+  return {
     kind,
-    browseId,
-    detectClientRegion(browseId),
-    signal
-  );
+    id: browseId,
+    title: browseId,
+    subtitle: '',
+    tracks: [],
+    error: `Unsupported or unknown provider for ${kind} entity "${browseId}".`,
+  };
 }

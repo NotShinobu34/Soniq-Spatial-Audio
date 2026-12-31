@@ -11,5 +11,5 @@
     "noEmit": true,
     "strict": true
   },
-  "include": ["vite.config.ts", "server/**/*.ts", "api/music/**/*.ts"]
+  "include": ["vite.config.ts", "server/**/*.ts", "api/**/*.ts"]
 }

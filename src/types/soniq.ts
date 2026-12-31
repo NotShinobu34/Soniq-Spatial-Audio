@@ -53,7 +53,16 @@ export type SearchResultTypeFilter =
 
 export type SearchProviderScope = 'all' | 'ytmusic' | 'audius' | 'library';
 
-export type CatalogProviderId = 'ytmusic' | 'audius' | 'local' | 'itunes' | 'demo';
+export type CatalogProviderId = 'ytmusic' | 'youtube' | 'audius' | 'musicbrainz' | 'local' | 'itunes' | 'demo';
+
+export type TrackAvailabilityState =
+  | 'full-playable'
+  | 'official-player'
+  | 'subscription-required'
+  | 'preview-only'
+  | 'metadata-only'
+  | 'unavailable'
+  | 'unverified';
 
 export type LyricsStatus =
   | 'idle'
@@ -97,6 +106,10 @@ export interface Track {
   codecLabel?: string;
   isPreview?: boolean;
   isDemo?: boolean;
+  availability?: TrackAvailabilityState;
+  isrc?: string;
+  recordingId?: string;
+  releaseYear?: number;
   spatialProfile: string;
   accentHex: string;
   secondaryHex: string;
@@ -104,7 +117,7 @@ export interface Track {
   artworkUrl?: string;
   previewUrl?: string;
   permalinkUrl?: string;
-  source?: 'ytmusic' | 'itunes' | 'audius' | 'saavn' | 'local' | 'studio';
+  source?: 'ytmusic' | 'youtube' | 'itunes' | 'audius' | 'musicbrainz' | 'saavn' | 'local' | 'studio';
   lyricsSource?: LyricsSource;
   lyricsStatus?: LyricsStatus;
   keySignature: string;
@@ -116,7 +129,7 @@ export interface Track {
 export interface CatalogArtist {
   id: string;
   kind: 'artist';
-  provider: 'ytmusic' | 'audius';
+  provider: 'ytmusic' | 'audius' | 'musicbrainz';
   browseId: string;
   name: string;
   subtitle: string;
@@ -127,7 +140,7 @@ export interface CatalogArtist {
 export interface CatalogAlbum {
   id: string;
   kind: 'album';
-  provider: 'ytmusic';
+  provider: 'ytmusic' | 'audius' | 'musicbrainz';
   browseId: string;
   title: string;
   artist: string;
@@ -140,7 +153,7 @@ export interface CatalogAlbum {
 export interface CatalogPlaylist {
   id: string;
   kind: 'playlist';
-  provider: 'ytmusic';
+  provider: 'ytmusic' | 'audius';
   browseId: string;
   title: string;
   author: string;
@@ -177,6 +190,8 @@ export interface SearchCatalogResponse {
   query: string;
   type: SearchResultTypeFilter;
   songs: Track[];
+  /** Strictly non-playable metadata-only discoveries (e.g. MusicBrainz WS/2). Never passed to audioEngine.play(). */
+  metadataOnlySongs?: Track[];
   videos: Track[];
   artists: CatalogArtist[];
   albums: CatalogAlbum[];
@@ -190,9 +205,11 @@ export interface SearchCatalogResponse {
   nextCursor: string | null;
   providerStatus: {
     ytmusic: 'ok' | 'error' | 'timeout' | 'skipped';
-    audius: 'ok' | 'error' | 'skipped';
+    audius: 'ok' | 'error' | 'skipped' | 'unsupported';
+    musicbrainz?: 'ok' | 'error' | 'rate_limited' | 'skipped' | 'unsupported';
     ytmusicError?: string | null;
     audiusError?: string | null;
+    musicbrainzError?: string | null;
   };
   cached?: boolean;
 }

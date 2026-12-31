@@ -1,4 +1,12 @@
-import type { MoodPromptId, PlaylistId, Track } from '../types/soniq';
+import type {
+  CatalogAlbum,
+  CatalogArtist,
+  CatalogEntityDetailsResponse,
+  CatalogPlaylist,
+  MoodPromptId,
+  PlaylistId,
+  Track,
+} from '../types/soniq';
 
 const AUDIUS_API_BASE = 'https://api.audius.co/v1';
 const AUDIUS_APP_NAME = 'SONIQ';
@@ -51,7 +59,17 @@ export interface ProviderCapabilities {
 
 export interface SearchTracksOptions {
   limit?: number;
+  offset?: number;
   signal?: AbortSignal;
+}
+
+export interface AudiusPaginatedResult<T> {
+  items: T[];
+  rawCount: number;
+  offset: number;
+  nextOffset: number | null;
+  hasMore: boolean;
+  error: string | null;
 }
 
 export interface StreamResolutionResult {
@@ -105,8 +123,41 @@ interface AudiusTrackItem {
   };
 }
 
+interface AudiusUserItem {
+  id?: string;
+  name?: string;
+  handle?: string;
+  bio?: string;
+  follower_count?: number;
+  track_count?: number;
+  profile_picture?: AudiusArtwork;
+}
+
+interface AudiusPlaylistItem {
+  id?: string;
+  playlist_name?: string;
+  description?: string;
+  is_album?: boolean;
+  track_count?: number;
+  permalink?: string;
+  artwork?: AudiusArtwork;
+  user?: {
+    name?: string;
+    handle?: string;
+  };
+  tracks?: AudiusTrackItem[];
+}
+
 interface AudiusListResponse {
   data?: AudiusTrackItem[];
+}
+
+interface AudiusUserListResponse {
+  data?: AudiusUserItem[];
+}
+
+interface AudiusPlaylistListResponse {
+  data?: AudiusPlaylistItem[];
 }
 
 interface AudiusSingleResponse {
@@ -327,6 +378,7 @@ function mapAudiusItem(item: AudiusTrackItem): { track: Track; tags: string; pla
     codecLabel: 'MP3 (Audius Open Audio)',
     isPreview: false,
     isDemo: false,
+    availability: 'full-playable',
     spatialProfile: 'Stereo / Optional Spatial',
     accentHex: palette.accentHex,
     secondaryHex: palette.secondaryHex,
@@ -352,27 +404,33 @@ function mapAudiusItem(item: AudiusTrackItem): { track: Track; tags: string; pla
 async function fetchAudiusSearchRaw(
   query: string,
   limit = 20,
+  offset = 0,
   signal?: AbortSignal
 ): Promise<{
   entries: { track: Track; tags: string; plays: number }[];
+  rawCount: number;
   error: string | null;
 }> {
   try {
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
     const res = await fetch(
       `${AUDIUS_API_BASE}/tracks/search?query=${encodeURIComponent(
         query
-      )}&app_name=${AUDIUS_APP_NAME}&limit=${limit}`,
+      )}&app_name=${AUDIUS_APP_NAME}&limit=${safeLimit}&offset=${safeOffset}`,
       { signal }
     );
     if (res.status === 429) {
       return {
         entries: [],
+        rawCount: 0,
         error: 'Audius search rate limit reached. Please retry in a moment.',
       };
     }
     if (!res.ok) {
       return {
         entries: [],
+        rawCount: 0,
         error: `Audius catalog returned HTTP ${res.status}.`,
       };
     }
@@ -383,13 +441,290 @@ async function fetchAudiusSearchRaw(
       .filter((x): x is { track: Track; tags: string; plays: number } =>
         Boolean(x)
       );
-    return { entries, error: null };
+    return { entries, rawCount: raw.length, error: null };
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    if (err instanceof Error && err.name === 'AbortError') throw err;
     return {
       entries: [],
+      rawCount: 0,
       error: 'Unable to reach the Audius music catalog (network error).',
     };
+  }
+}
+
+/**
+ * F34: Genuine offset-paginated Audius track search.
+ * Tracks raw offset independently of filtered items so pagination position
+ * never drifts or silently truncates at 16 entries.
+ */
+export async function searchAudiusTracksPaginated(
+  query: string,
+  options?: SearchTracksOptions
+): Promise<AudiusPaginatedResult<Track>> {
+  const trimmed = query.trim();
+  const limit = Math.max(1, Math.min(50, Math.floor(options?.limit ?? 20)));
+  const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+  const signal = options?.signal;
+  if (!trimmed) {
+    return { items: [], rawCount: 0, offset, nextOffset: null, hasMore: false, error: null };
+  }
+
+  const page = await fetchAudiusSearchRaw(trimmed, limit, offset, signal);
+  if (page.error && page.entries.length === 0) {
+    return { items: [], rawCount: 0, offset, nextOffset: null, hasMore: false, error: page.error };
+  }
+
+  const deduped = new Map<string, { track: Track; score: number; plays: number }>();
+  for (const entry of page.entries) {
+    const score = scoreSearchTrack(entry.track, trimmed, entry.tags);
+    const existing = deduped.get(entry.track.id);
+    if (!existing || score > existing.score) {
+      deduped.set(entry.track.id, {
+        track: entry.track,
+        score,
+        plays: entry.plays,
+      });
+    }
+  }
+
+  // Keep provider pagination order intact for offset continuity while ranking inside each page
+  const items = Array.from(deduped.values())
+    .sort((a, b) => {
+      const totalA = a.score + Math.min(12, Math.log10(a.plays + 1) * 2);
+      const totalB = b.score + Math.min(12, Math.log10(b.plays + 1) * 2);
+      return totalB - totalA;
+    })
+    .map((item) => item.track);
+
+  // Use RAW count (pre-filter) so filtered short/non-streamable tracks don't hide later pages
+  const hasMore = page.rawCount >= limit;
+  const nextOffset = hasMore ? offset + page.rawCount : null;
+
+  return {
+    items,
+    rawCount: page.rawCount,
+    offset,
+    nextOffset,
+    hasMore,
+    error: items.length > 0 ? null : page.error,
+  };
+}
+
+function mapAudiusUser(item: AudiusUserItem): CatalogArtist | null {
+  if (!item.id || (!item.name && !item.handle)) return null;
+  const name = (item.name || item.handle || '').trim();
+  const trackCountLabel =
+    typeof item.track_count === 'number' && item.track_count >= 0
+      ? `${item.track_count} tracks`
+      : '';
+  const artworkUrl =
+    item.profile_picture?.['480x480'] ||
+    item.profile_picture?.['1000x1000'] ||
+    item.profile_picture?.['150x150'];
+  return {
+    id: `audius-artist-${item.id}`,
+    kind: 'artist',
+    provider: 'audius',
+    browseId: `audius:artist:${item.id}`,
+    name,
+    subtitle: [item.handle ? `@${item.handle}` : '', trackCountLabel].filter(Boolean).join(' · ') || 'Audius Artist',
+    artworkUrl,
+    permalinkUrl: item.handle ? `https://audius.co/${encodeURIComponent(item.handle)}` : undefined,
+  };
+}
+
+function mapAudiusCollection(
+  item: AudiusPlaylistItem,
+  expectedKind: 'album' | 'playlist'
+): CatalogAlbum | CatalogPlaylist | null {
+  if (!item.id || !item.playlist_name) return null;
+  const isAlbum = item.is_album === true;
+  if (expectedKind === 'album' && !isAlbum) return null;
+  if (expectedKind === 'playlist' && isAlbum) return null;
+
+  const creator = (item.user?.name || item.user?.handle || 'Audius Creator').trim();
+  const trackCountText =
+    typeof item.track_count === 'number' && item.track_count >= 0
+      ? `${item.track_count} tracks`
+      : undefined;
+  const artworkUrl =
+    item.artwork?.['480x480'] ||
+    item.artwork?.['1000x1000'] ||
+    item.artwork?.['150x150'];
+  const permalinkUrl = item.permalink ? `https://audius.co${item.permalink}` : undefined;
+
+  if (expectedKind === 'album') {
+    return {
+      id: `audius-album-${item.id}`,
+      kind: 'album',
+      provider: 'audius',
+      browseId: `audius:album:${item.id}`,
+      title: item.playlist_name.trim(),
+      artist: creator,
+      subtitle: ['Album', creator, trackCountText].filter(Boolean).join(' · '),
+      artworkUrl,
+      permalinkUrl,
+    };
+  }
+  return {
+    id: `audius-playlist-${item.id}`,
+    kind: 'playlist',
+    provider: 'audius',
+    browseId: `audius:playlist:${item.id}`,
+    title: item.playlist_name.trim(),
+    author: creator,
+    trackCountText,
+    subtitle: ['Playlist', creator, trackCountText].filter(Boolean).join(' · '),
+    artworkUrl,
+    permalinkUrl,
+  };
+}
+
+export async function searchAudiusArtists(
+  query: string,
+  options?: SearchTracksOptions
+): Promise<AudiusPaginatedResult<CatalogArtist>> {
+  const trimmed = query.trim();
+  const limit = Math.max(1, Math.min(50, Math.floor(options?.limit ?? 16)));
+  const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+  if (!trimmed) {
+    return { items: [], rawCount: 0, offset, nextOffset: null, hasMore: false, error: null };
+  }
+  try {
+    const res = await fetch(
+      `${AUDIUS_API_BASE}/users/search?query=${encodeURIComponent(trimmed)}&app_name=${AUDIUS_APP_NAME}&limit=${limit}&offset=${offset}`,
+      { signal: options?.signal }
+    );
+    if (!res.ok) {
+      return { items: [], rawCount: 0, offset, nextOffset: null, hasMore: false, error: `Audius artists HTTP ${res.status}.` };
+    }
+    const json = (await res.json()) as AudiusUserListResponse;
+    const raw = Array.isArray(json.data) ? json.data : [];
+    const items = raw.map(mapAudiusUser).filter((x): x is CatalogArtist => Boolean(x));
+    const hasMore = raw.length >= limit;
+    return {
+      items,
+      rawCount: raw.length,
+      offset,
+      nextOffset: hasMore ? offset + raw.length : null,
+      hasMore,
+      error: null,
+    };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') throw err;
+    return { items: [], rawCount: 0, offset, nextOffset: null, hasMore: false, error: 'Unable to reach Audius artist search.' };
+  }
+}
+
+export async function searchAudiusCollections(
+  query: string,
+  expectedKind: 'album' | 'playlist',
+  options?: SearchTracksOptions
+): Promise<AudiusPaginatedResult<CatalogAlbum | CatalogPlaylist>> {
+  const trimmed = query.trim();
+  const limit = Math.max(1, Math.min(50, Math.floor(options?.limit ?? 20)));
+  const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+  if (!trimmed) {
+    return { items: [], rawCount: 0, offset, nextOffset: null, hasMore: false, error: null };
+  }
+  try {
+    const res = await fetch(
+      `${AUDIUS_API_BASE}/playlists/search?query=${encodeURIComponent(trimmed)}&app_name=${AUDIUS_APP_NAME}&limit=${limit}&offset=${offset}`,
+      { signal: options?.signal }
+    );
+    if (!res.ok) {
+      return { items: [], rawCount: 0, offset, nextOffset: null, hasMore: false, error: `Audius ${expectedKind}s HTTP ${res.status}.` };
+    }
+    const json = (await res.json()) as AudiusPlaylistListResponse;
+    const raw = Array.isArray(json.data) ? json.data : [];
+    // Strictly distinguish `is_album === true` from regular playlists (never label every playlist as an album)
+    const items = raw
+      .map((item) => mapAudiusCollection(item, expectedKind))
+      .filter((x): x is CatalogAlbum | CatalogPlaylist => Boolean(x));
+    const hasMore = raw.length >= limit;
+    return {
+      items,
+      rawCount: raw.length,
+      offset,
+      nextOffset: hasMore ? offset + raw.length : null,
+      hasMore,
+      error: null,
+    };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') throw err;
+    return { items: [], rawCount: 0, offset, nextOffset: null, hasMore: false, error: `Unable to reach Audius ${expectedKind} search.` };
+  }
+}
+
+export async function browseAudiusEntity(
+  kind: 'artist' | 'album' | 'playlist',
+  rawId: string,
+  signal?: AbortSignal
+): Promise<CatalogEntityDetailsResponse> {
+  const cleanId = rawId
+    .replace(/^audius:(?:artist|album|playlist):/i, '')
+    .replace(/^audius-(?:artist|album|playlist)-/i, '')
+    .trim();
+  if (!cleanId) {
+    return { kind, id: rawId, title: '', subtitle: '', tracks: [], error: 'Invalid Audius entity ID.' };
+  }
+
+  try {
+    if (kind === 'artist') {
+      const [userRes, tracksRes] = await Promise.all([
+        fetch(`${AUDIUS_API_BASE}/users/${encodeURIComponent(cleanId)}?app_name=${AUDIUS_APP_NAME}`, { signal }),
+        fetch(`${AUDIUS_API_BASE}/users/${encodeURIComponent(cleanId)}/tracks?app_name=${AUDIUS_APP_NAME}&limit=25`, { signal }),
+      ]);
+      if (!userRes.ok) {
+        return { kind, id: rawId, title: cleanId, subtitle: '', tracks: [], error: `Audius artist HTTP ${userRes.status}.` };
+      }
+      const userJson = (await userRes.json()) as { data?: AudiusUserItem };
+      const u = userJson.data;
+      const tracksJson = tracksRes.ok ? ((await tracksRes.json()) as AudiusListResponse) : { data: [] };
+      const tracks = (Array.isArray(tracksJson.data) ? tracksJson.data : [])
+        .map(mapAudiusItem)
+        .filter((x): x is { track: Track; tags: string; plays: number } => Boolean(x))
+        .map((x) => x.track);
+      return {
+        kind: 'artist',
+        id: `audius:artist:${cleanId}`,
+        title: (u?.name || u?.handle || cleanId).trim(),
+        subtitle: [u?.handle ? `@${u.handle}` : '', `${tracks.length} playable tracks`].filter(Boolean).join(' · '),
+        artworkUrl: u?.profile_picture?.['480x480'] || u?.profile_picture?.['1000x1000'],
+        tracks,
+        error: null,
+      };
+    }
+
+    const res = await fetch(
+      `${AUDIUS_API_BASE}/playlists/${encodeURIComponent(cleanId)}?app_name=${AUDIUS_APP_NAME}`,
+      { signal }
+    );
+    if (!res.ok) {
+      return { kind, id: rawId, title: cleanId, subtitle: '', tracks: [], error: `Audius ${kind} HTTP ${res.status}.` };
+    }
+    const json = (await res.json()) as { data?: AudiusPlaylistItem[] | AudiusPlaylistItem };
+    const pl = Array.isArray(json.data) ? json.data[0] : json.data;
+    if (!pl) {
+      return { kind, id: rawId, title: cleanId, subtitle: '', tracks: [], error: `Audius ${kind} not found.` };
+    }
+    const rawTracks = Array.isArray(pl.tracks) ? pl.tracks : [];
+    const tracks = rawTracks
+      .map(mapAudiusItem)
+      .filter((x): x is { track: Track; tags: string; plays: number } => Boolean(x))
+      .map((x) => x.track);
+    return {
+      kind: pl.is_album ? 'album' : 'playlist',
+      id: `audius:${pl.is_album ? 'album' : 'playlist'}:${cleanId}`,
+      title: (pl.playlist_name || cleanId).trim(),
+      subtitle: [(pl.user?.name || pl.user?.handle || 'Audius').trim(), `${tracks.length} tracks`].join(' · '),
+      artworkUrl: pl.artwork?.['480x480'] || pl.artwork?.['1000x1000'],
+      tracks,
+      error: null,
+    };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') throw err;
+    return { kind, id: rawId, title: cleanId, subtitle: '', tracks: [], error: `Unable to load Audius ${kind}.` };
   }
 }
 
@@ -400,6 +735,7 @@ export const audiusProviderAdapter: MusicProviderAdapter = {
   ): Promise<{ tracks: Track[]; error: string | null }> {
     const trimmed = query.trim();
     const limit = options?.limit ?? 18;
+    const offset = options?.offset ?? 0;
     const signal = options?.signal;
     if (!trimmed) return { tracks: [], error: null };
 
@@ -407,6 +743,7 @@ export const audiusProviderAdapter: MusicProviderAdapter = {
     const primary = await fetchAudiusSearchRaw(
       trimmed,
       Math.max(limit + 6, 22),
+      offset,
       signal
     );
 
@@ -418,7 +755,7 @@ export const audiusProviderAdapter: MusicProviderAdapter = {
     if (!error && pool.length < 4 && words.length >= 2) {
       const leadTerm = words[0];
       if (leadTerm.length >= 3) {
-        const additive = await fetchAudiusSearchRaw(leadTerm, 10, signal);
+        const additive = await fetchAudiusSearchRaw(leadTerm, 10, 0, signal);
         if (!additive.error) {
           pool.push(...additive.entries);
         }

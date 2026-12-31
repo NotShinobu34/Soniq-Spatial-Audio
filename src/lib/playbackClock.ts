@@ -43,7 +43,7 @@ export function getActivePlaybackTimeSec(
   if (!track) return safeFallback;
 
   const liveRaw =
-    track.provider === 'ytmusic'
+    track.provider === 'ytmusic' || track.provider === 'youtube'
       ? sources.getYouTubeTimeSec(track.id)
       : sources.getAudioTimeSec(track.id);
 
@@ -65,7 +65,7 @@ export function resolveRecoveryTimeSec(
   if (!track) return safeFallback;
 
   const liveRaw =
-    track.provider === 'ytmusic'
+    track.provider === 'ytmusic' || track.provider === 'youtube'
       ? sources.getYouTubeTimeSec(track.id)
       : sources.getAudioTimeSec(track.id);
 
