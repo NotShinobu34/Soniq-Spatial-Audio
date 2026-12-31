@@ -81,14 +81,20 @@ export function SoniqVinylCore({
   const rootGroupRef = useRef<THREE.Group>(null);
   const discSpinRef = useRef<THREE.Group>(null);
   const spatialRingRef = useRef<THREE.Mesh>(null);
+  const secondaryRingRef = useRef<THREE.Mesh>(null);
+  const outerHaloRingRef = useRef<THREE.Mesh>(null);
   const vinylMaterialRef =
     useRef<ComponentRef<typeof MeshTransmissionMaterial>>(null);
   const collarMaterialRef = useRef<THREE.MeshStandardMaterial>(null);
   const trackRingMatARef = useRef<THREE.MeshBasicMaterial>(null);
   const trackRingMatBRef = useRef<THREE.MeshBasicMaterial>(null);
   const spatialRingMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const secondaryRingMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const outerHaloMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const floatTimeRef = useRef(0);
   const targetColorA = useMemo(() => new THREE.Color('#10b981'), []);
   const targetColorB = useMemo(() => new THREE.Color('#8b5cf6'), []);
+  const cyanAccent = useMemo(() => new THREE.Color('#06b6d4'), []);
 
   useEffect(() => {
     targetColorA.set(dynamicPrimaryHex);
@@ -113,22 +119,40 @@ export function SoniqVinylCore({
 
   const { size, camera } = useThree();
   const isCompact = size.width < 1024;
+  const isMobile = size.width < 640;
   const isLight = theme === 'light';
   const themeMixTarget = isLight ? 1 : 0;
 
-  // Track pointer globally so canvas stays pointer-events-none (skip when reducedMotion)
+  // Track pointer and touch gently globally so canvas stays pointer-events-none (skip when reducedMotion)
   useEffect(() => {
     if (reducedMotion) {
       pointerRef.current.x = 0;
       pointerRef.current.y = 0;
       return;
     }
+    const updatePointer = (clientX: number, clientY: number) => {
+      pointerRef.current.x = Math.max(
+        -1,
+        Math.min(1, (clientX / window.innerWidth) * 2 - 1)
+      );
+      pointerRef.current.y = Math.max(
+        -1,
+        Math.min(1, -(clientY / window.innerHeight) * 2 + 1)
+      );
+    };
     const onPointerMove = (e: PointerEvent) => {
-      pointerRef.current.x = (e.clientX / window.innerWidth) * 2 - 1;
-      pointerRef.current.y = -(e.clientY / window.innerHeight) * 2 + 1;
+      updatePointer(e.clientX, e.clientY);
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      const touch = e.touches[0];
+      if (touch) updatePointer(touch.clientX, touch.clientY);
     };
     window.addEventListener('pointermove', onPointerMove, { passive: true });
-    return () => window.removeEventListener('pointermove', onPointerMove);
+    window.addEventListener('touchmove', onTouchMove, { passive: true });
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('touchmove', onTouchMove);
+    };
   }, [reducedMotion]);
 
   // Procedural beveled vinyl disc geometry (annulus with inner spindle cutout)
@@ -191,11 +215,11 @@ export function SoniqVinylCore({
     const p = THREE.MathUtils.clamp(scrollStateRef.current.progress, 0, 1);
 
     // Chapter choreography keyframes across normalized scroll [0 -> 1]
-    // Ch1: 0.00-0.25 | Ch2: 0.25-0.50 | Ch3: 0.50-0.80 | Ch4: 0.80-1.00
-    let targetX = isCompact ? 0 : 1.62;
-    let targetY = isCompact ? 0.68 : 0.05;
-    let targetZ = isCompact ? -0.8 : 0;
-    let targetScale = isCompact ? 0.68 : 1.0;
+    // On compact screens (< 1024px) Hero places the 3D sphere cleanly below the headline area
+    let targetX = isCompact ? 0 : 1.72;
+    let targetY = isCompact ? -1.48 : 0.04;
+    let targetZ = isCompact ? -1.35 : 0;
+    let targetScale = isMobile ? 0.56 : isCompact ? 0.64 : 0.98;
 
     let tiltX = 0.42;
     let tiltY = -0.36;
@@ -203,7 +227,7 @@ export function SoniqVinylCore({
 
     let camX = 0;
     let camY = 0.12;
-    let camZ = isCompact ? 6.8 : 6.1;
+    let camZ = isCompact ? 7.0 : 6.15;
 
     let scrollWaveBoost = 0.12;
 
@@ -213,7 +237,7 @@ export function SoniqVinylCore({
         targetX = isCompact ? 0 : -1.25;
         targetY = isCompact ? 0.72 : 0.12;
         targetZ = isCompact ? -0.35 : 0.18;
-        targetScale = isCompact ? 0.68 : 1.05;
+        targetScale = isCompact ? 0.66 : 1.04;
 
         tiltX = 0.36;
         tiltY = isCompact ? -0.12 : 0.24;
@@ -221,14 +245,14 @@ export function SoniqVinylCore({
 
         camX = 0;
         camY = 0.05;
-        camZ = isCompact ? 6.4 : 5.45;
+        camZ = isCompact ? 6.6 : 5.45;
         scrollWaveBoost = isPlaying ? 0.92 : 0.25;
       } else {
         // Ambient dimmed backdrop behind Spotify-style workspace
         targetX = isCompact ? 0 : 0.35;
         targetY = 0.04;
         targetZ = -0.65;
-        targetScale = isCompact ? 0.74 : 1.0;
+        targetScale = isCompact ? 0.72 : 1.0;
 
         tiltX = 0.34;
         tiltY = -0.18;
@@ -236,16 +260,20 @@ export function SoniqVinylCore({
 
         camX = 0;
         camY = 0.04;
-        camZ = isCompact ? 6.6 : 5.8;
+        camZ = isCompact ? 6.8 : 5.8;
         scrollWaveBoost = isPlaying ? 0.75 : 0.2;
       }
     } else if (p < 0.25) {
       // Transition Ch1 -> Ch2
       const t = THREE.MathUtils.smoothstep(p, 0.08, 0.25);
-      targetX = THREE.MathUtils.lerp(isCompact ? 0 : 1.62, isCompact ? 0 : -1.58, t);
-      targetY = THREE.MathUtils.lerp(isCompact ? 0.68 : 0.05, isCompact ? 0.72 : -0.08, t);
-      targetZ = THREE.MathUtils.lerp(isCompact ? -0.8 : 0, isCompact ? -0.75 : 0.25, t);
-      targetScale = THREE.MathUtils.lerp(isCompact ? 0.68 : 1.0, isCompact ? 0.72 : 1.08, t);
+      targetX = THREE.MathUtils.lerp(isCompact ? 0 : 1.72, isCompact ? 0 : -1.62, t);
+      targetY = THREE.MathUtils.lerp(isCompact ? -1.48 : 0.04, isCompact ? 0.3 : -0.06, t);
+      targetZ = THREE.MathUtils.lerp(isCompact ? -1.35 : 0, isCompact ? -1.2 : 0.22, t);
+      targetScale = THREE.MathUtils.lerp(
+        isMobile ? 0.56 : isCompact ? 0.64 : 0.98,
+        isMobile ? 0.58 : isCompact ? 0.68 : 1.05,
+        t
+      );
 
       tiltX = THREE.MathUtils.lerp(0.42, 0.96, t);
       tiltY = THREE.MathUtils.lerp(-0.36, 0.54, t);
@@ -253,16 +281,20 @@ export function SoniqVinylCore({
 
       camX = THREE.MathUtils.lerp(0, -0.32, t);
       camY = THREE.MathUtils.lerp(0.12, -0.24, t);
-      camZ = THREE.MathUtils.lerp(isCompact ? 6.8 : 6.1, isCompact ? 5.6 : 4.25, t);
+      camZ = THREE.MathUtils.lerp(isCompact ? 7.0 : 6.15, isCompact ? 6.0 : 4.35, t);
 
       scrollWaveBoost = THREE.MathUtils.lerp(0.12, 0.88, t);
     } else if (p < 0.52) {
       // Hold macro Ch2 -> glide to Ch3 ambient backdrop
       const t = THREE.MathUtils.smoothstep(p, 0.36, 0.52);
-      targetX = THREE.MathUtils.lerp(isCompact ? 0 : -1.58, 0, t);
-      targetY = THREE.MathUtils.lerp(isCompact ? 0.72 : -0.08, isCompact ? 0.2 : 0.05, t);
-      targetZ = THREE.MathUtils.lerp(isCompact ? -0.75 : 0.25, -1.25, t);
-      targetScale = THREE.MathUtils.lerp(isCompact ? 0.72 : 1.08, isCompact ? 0.8 : 1.02, t);
+      targetX = THREE.MathUtils.lerp(isCompact ? 0 : -1.62, 0, t);
+      targetY = THREE.MathUtils.lerp(isCompact ? 0.3 : -0.06, isCompact ? 0.1 : 0.04, t);
+      targetZ = THREE.MathUtils.lerp(isCompact ? -1.2 : 0.22, -1.35, t);
+      targetScale = THREE.MathUtils.lerp(
+        isMobile ? 0.58 : isCompact ? 0.68 : 1.05,
+        isMobile ? 0.64 : isCompact ? 0.74 : 1.0,
+        t
+      );
 
       tiltX = THREE.MathUtils.lerp(0.96, 0.24, t);
       tiltY = THREE.MathUtils.lerp(0.54, 0.0, t);
@@ -270,16 +302,20 @@ export function SoniqVinylCore({
 
       camX = THREE.MathUtils.lerp(-0.32, 0, t);
       camY = THREE.MathUtils.lerp(-0.24, 0, t);
-      camZ = THREE.MathUtils.lerp(isCompact ? 5.6 : 4.25, isCompact ? 6.5 : 5.7, t);
+      camZ = THREE.MathUtils.lerp(isCompact ? 6.0 : 4.35, isCompact ? 6.8 : 5.75, t);
 
       scrollWaveBoost = THREE.MathUtils.lerp(0.88, isPlaying ? 0.95 : 0.25, t);
     } else if (p < 0.8) {
       // Hold Ch3 sandbox -> glide toward Ch4 bottom-center
       const t = THREE.MathUtils.smoothstep(p, 0.68, 0.8);
       targetX = 0;
-      targetY = THREE.MathUtils.lerp(isCompact ? 0.2 : 0.05, isCompact ? -1.1 : -1.35, t);
-      targetZ = THREE.MathUtils.lerp(-1.25, -0.55, t);
-      targetScale = THREE.MathUtils.lerp(isCompact ? 0.8 : 1.02, isCompact ? 0.76 : 0.96, t);
+      targetY = THREE.MathUtils.lerp(isCompact ? 0.1 : 0.04, isCompact ? -1.25 : -1.38, t);
+      targetZ = THREE.MathUtils.lerp(-1.35, -0.65, t);
+      targetScale = THREE.MathUtils.lerp(
+        isMobile ? 0.64 : isCompact ? 0.74 : 1.0,
+        isMobile ? 0.62 : isCompact ? 0.72 : 0.94,
+        t
+      );
 
       tiltX = THREE.MathUtils.lerp(0.24, 0.62, t);
       tiltY = THREE.MathUtils.lerp(0.0, 0.14, t);
@@ -287,15 +323,15 @@ export function SoniqVinylCore({
 
       camX = 0;
       camY = THREE.MathUtils.lerp(0, 0.28, t);
-      camZ = THREE.MathUtils.lerp(isCompact ? 6.5 : 5.7, isCompact ? 6.6 : 5.85, t);
+      camZ = THREE.MathUtils.lerp(isCompact ? 6.8 : 5.75, isCompact ? 6.8 : 5.9, t);
 
       scrollWaveBoost = THREE.MathUtils.lerp(isPlaying ? 0.95 : 0.25, 0.3, t);
     } else {
       // Chapter 4 settled bottom-center framing Bento grid
       targetX = 0;
-      targetY = isCompact ? -1.1 : -1.35;
-      targetZ = -0.55;
-      targetScale = isCompact ? 0.76 : 0.96;
+      targetY = isCompact ? -1.25 : -1.38;
+      targetZ = -0.65;
+      targetScale = isMobile ? 0.62 : isCompact ? 0.72 : 0.94;
 
       tiltX = 0.62;
       tiltY = 0.14;
@@ -303,24 +339,44 @@ export function SoniqVinylCore({
 
       camX = 0;
       camY = 0.28;
-      camZ = isCompact ? 6.6 : 5.85;
+      camZ = isCompact ? 6.8 : 5.9;
       scrollWaveBoost = 0.3;
     }
 
     scrollIntensityRef.current = scrollWaveBoost;
 
-    // Mouse parallax (disabled under reduced motion)
-    const parallaxX = reducedMotion ? 0 : pointerRef.current.x * 0.18;
-    const parallaxY = reducedMotion ? 0 : pointerRef.current.y * 0.14;
+    // Subtle floating motion (respects reduced motion)
+    if (!reducedMotion) {
+      floatTimeRef.current += dt;
+    }
+    const floatY = reducedMotion ? 0 : Math.sin(floatTimeRef.current * 0.95) * 0.095;
+    const floatTilt = reducedMotion ? 0 : Math.sin(floatTimeRef.current * 0.62) * 0.035;
 
-    desiredGroupPos.set(targetX + parallaxX * 0.45, targetY + parallaxY * 0.35, targetZ);
+    // Mouse / touch parallax (disabled under reduced motion)
+    const parallaxX = reducedMotion ? 0 : pointerRef.current.x * 0.2;
+    const parallaxY = reducedMotion ? 0 : pointerRef.current.y * 0.15;
+
+    desiredGroupPos.set(
+      targetX + parallaxX * 0.45,
+      targetY + floatY + parallaxY * 0.35,
+      targetZ
+    );
     group.position.lerp(desiredGroupPos, 0.075);
 
-    const s = THREE.MathUtils.lerp(group.scale.x, targetScale, 0.08);
+    const bassBreath = isPlaying && !reducedMotion ? smoothed.bass * 0.045 : 0;
+    const s = THREE.MathUtils.lerp(group.scale.x, targetScale + bassBreath, 0.08);
     group.scale.setScalar(s);
 
-    group.rotation.x = THREE.MathUtils.lerp(group.rotation.x, tiltX - parallaxY * 0.35, 0.075);
-    group.rotation.y = THREE.MathUtils.lerp(group.rotation.y, tiltY + parallaxX * 0.42, 0.075);
+    group.rotation.x = THREE.MathUtils.lerp(
+      group.rotation.x,
+      tiltX + floatTilt - parallaxY * 0.34,
+      0.075
+    );
+    group.rotation.y = THREE.MathUtils.lerp(
+      group.rotation.y,
+      tiltY + parallaxX * 0.44,
+      0.075
+    );
     group.rotation.z = THREE.MathUtils.lerp(group.rotation.z, tiltZ, 0.075);
 
     desiredCamPos.set(camX + parallaxX * 0.22, camY + parallaxY * 0.18, camZ);
@@ -332,11 +388,15 @@ export function SoniqVinylCore({
     );
     camera.lookAt(lookAtTarget);
 
-    // Keep 3D glass vinyl stationary when isPlaying is false
-    if (discSpinRef.current && isPlaying && !reducedMotion) {
-      const baseSpin = 0.24 * (bpm / 60) * 1.45;
-      const midSpinBoost = smoothed.mid * 1.55;
-      discSpinRef.current.rotation.z -= dt * (baseSpin + midSpinBoost);
+    // Subtle idle rotation + audio-reactive acceleration driven by mid frequencies
+    if (discSpinRef.current && !reducedMotion) {
+      if (isPlaying) {
+        const baseSpin = 0.24 * (bpm / 60) * 1.45;
+        const midSpinBoost = smoothed.mid * 1.55;
+        discSpinRef.current.rotation.z -= dt * (baseSpin + midSpinBoost);
+      } else {
+        discSpinRef.current.rotation.z -= dt * 0.055;
+      }
     }
 
     if (vinylMaterialRef.current) {
@@ -398,16 +458,84 @@ export function SoniqVinylCore({
       violetLightRef.current.color.lerp(targetColorB, 0.08);
     }
 
-    // Spatial halo pulse driven by bass + overall energy (stationary when paused)
+    // Spatial halo rings: bass drives breathing, mid drives orbital rotation, treble lifts glow
     if (spatialRingRef.current) {
       const targetRingScale = spatialEnabled
-        ? 1.0 + (isPlaying ? smoothed.bass * 0.065 + smoothed.energy * 0.04 : 0.0)
-        : 0.92;
-      const rs = THREE.MathUtils.lerp(spatialRingRef.current.scale.x, targetRingScale, 0.16);
+        ? 1.0 + (isPlaying ? smoothed.bass * 0.075 + smoothed.energy * 0.045 : 0.0)
+        : 0.94;
+      const rs = THREE.MathUtils.lerp(
+        spatialRingRef.current.scale.x,
+        targetRingScale,
+        0.16
+      );
       spatialRingRef.current.scale.setScalar(rs);
-      if (isPlaying && !reducedMotion && spatialEnabled) {
-        spatialRingRef.current.rotation.z += dt * (0.35 + smoothed.mid * 0.45);
+      if (!reducedMotion) {
+        spatialRingRef.current.rotation.z +=
+          dt * (isPlaying ? 0.34 + smoothed.mid * 0.65 : 0.12);
       }
+    }
+
+    if (secondaryRingRef.current) {
+      const targetSecScale =
+        1.0 + (isPlaying ? smoothed.mid * 0.065 + smoothed.bass * 0.035 : 0);
+      const secS = THREE.MathUtils.lerp(
+        secondaryRingRef.current.scale.x,
+        targetSecScale,
+        0.14
+      );
+      secondaryRingRef.current.scale.setScalar(secS);
+      if (!reducedMotion) {
+        secondaryRingRef.current.rotation.z -=
+          dt * (isPlaying ? 0.26 + smoothed.mid * 0.52 : 0.08);
+        secondaryRingRef.current.rotation.x =
+          -0.46 + Math.sin(floatTimeRef.current * 0.45) * 0.08;
+      }
+    }
+
+    if (secondaryRingMatRef.current) {
+      secondaryRingMatRef.current.color.lerp(
+        spatialEnabled ? cyanAccent : targetColorB,
+        0.08
+      );
+      const targetOp = isPlaying
+        ? Math.min(0.72, 0.28 + smoothed.treble * 0.42)
+        : isLight
+          ? 0.2
+          : 0.26;
+      secondaryRingMatRef.current.opacity = THREE.MathUtils.lerp(
+        secondaryRingMatRef.current.opacity,
+        targetOp,
+        0.15
+      );
+    }
+
+    if (outerHaloRingRef.current) {
+      const haloScale =
+        1.0 + (isPlaying ? smoothed.bass * 0.1 + smoothed.energy * 0.04 : 0);
+      const hs = THREE.MathUtils.lerp(
+        outerHaloRingRef.current.scale.x,
+        haloScale,
+        0.12
+      );
+      outerHaloRingRef.current.scale.setScalar(hs);
+      if (!reducedMotion) {
+        outerHaloRingRef.current.rotation.z +=
+          dt * (isPlaying ? 0.14 + smoothed.mid * 0.25 : 0.04);
+      }
+    }
+
+    if (outerHaloMatRef.current) {
+      outerHaloMatRef.current.color.lerp(targetColorB, 0.08);
+      const haloOp = isPlaying
+        ? Math.min(0.45, 0.14 + smoothed.treble * 0.3)
+        : isLight
+          ? 0.1
+          : 0.15;
+      outerHaloMatRef.current.opacity = THREE.MathUtils.lerp(
+        outerHaloMatRef.current.opacity,
+        haloOp,
+        0.12
+      );
     }
   });
 
@@ -420,7 +548,7 @@ export function SoniqVinylCore({
             ref={vinylMaterialRef}
             backside={false}
             samples={transmissionSamples}
-            resolution={512}
+            resolution={isMobile ? 256 : 512}
             transmission={isLight ? 0.92 : 0.88}
             roughness={isLight ? 0.14 : 0.18}
             thickness={0.48}
@@ -486,14 +614,36 @@ export function SoniqVinylCore({
         </mesh>
       </group>
 
-      {/* Spatial Orbit Field Ring */}
+      {/* Primary Spatial Orbit Field Ring (Emerald) */}
       <mesh ref={spatialRingRef} rotation={[0.18, 0.12, 0]}>
-        <torusGeometry args={[2.46, 0.006, 12, 128]} />
+        <torusGeometry args={[2.46, 0.008, 12, 128]} />
         <meshBasicMaterial
           ref={spatialRingMatRef}
           color={spatialEnabled ? '#10b981' : '#64748b'}
           transparent
-          opacity={spatialEnabled ? (isLight ? 0.35 : 0.45) : 0.12}
+          opacity={spatialEnabled ? (isLight ? 0.35 : 0.48) : 0.16}
+        />
+      </mesh>
+
+      {/* Secondary Tilted Counter-Rotating Orbital Ring (Cyan) */}
+      <mesh ref={secondaryRingRef} rotation={[-0.46, 0.34, 0]}>
+        <torusGeometry args={[2.76, 0.007, 12, 128]} />
+        <meshBasicMaterial
+          ref={secondaryRingMatRef}
+          color="#06b6d4"
+          transparent
+          opacity={isLight ? 0.2 : 0.26}
+        />
+      </mesh>
+
+      {/* Outer Ambient Harmonic Halo Ring (Violet) */}
+      <mesh ref={outerHaloRingRef} rotation={[0.58, -0.28, 0]}>
+        <torusGeometry args={[3.04, 0.005, 10, 128]} />
+        <meshBasicMaterial
+          ref={outerHaloMatRef}
+          color="#8b5cf6"
+          transparent
+          opacity={isLight ? 0.1 : 0.15}
         />
       </mesh>
 

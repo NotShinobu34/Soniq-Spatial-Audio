@@ -228,12 +228,16 @@ export function FerrofluidCore({
       const kickScale =
         !isPlaying || reducedMotion
           ? 1.0
-          : 1.0 + mat.uniforms.uBass.value * 0.08;
+          : 1.0 + mat.uniforms.uBass.value * 0.11;
       meshRef.current.scale.setScalar(kickScale);
 
-      if (isPlaying && !reducedMotion) {
-        meshRef.current.rotation.y += dt * 0.65;
-        meshRef.current.rotation.x += dt * 0.25;
+      if (!reducedMotion) {
+        if (isPlaying) {
+          meshRef.current.rotation.y += dt * (0.55 + bands.mid * 0.45);
+          meshRef.current.rotation.x += dt * (0.2 + bands.treble * 0.18);
+        } else {
+          meshRef.current.rotation.y += dt * 0.12;
+        }
       }
     }
   });

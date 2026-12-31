@@ -158,7 +158,7 @@ export function installMockAudioEnv(sampleRate = 48000): MockAudioEnvironment {
     createBiquadFilter() {
       return {
         type: 'peaking',
-        frequency: { value: 0 },
+        frequency: { value: 0, setTargetAtTime: vi.fn() },
         Q: { value: 1 },
         gain: { value: 0, setTargetAtTime: vi.fn() },
         connect: vi.fn(),
@@ -166,7 +166,7 @@ export function installMockAudioEnv(sampleRate = 48000): MockAudioEnvironment {
     }
     createDelay() {
       return {
-        delayTime: { value: 0 },
+        delayTime: { value: 0, setTargetAtTime: vi.fn() },
         connect: vi.fn(),
       };
     }
