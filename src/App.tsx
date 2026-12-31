@@ -16,6 +16,7 @@ import {
   DEFAULT_EQ_SETTINGS,
   type EqSettings,
 } from './lib/audioEngine';
+import { canCrossfadeTracks } from './lib/audioCapabilities';
 import {
   extractDominantAccent,
   interpolateDynamicAccentCss,
@@ -26,11 +27,55 @@ import {
   buildLyricsCacheKey,
   clearLyricsCacheForTrack,
 } from './lib/lyricsService';
+import {
+  isExternalArtworkAllowed,
+  isExternalEnrichmentAllowed,
+} from './lib/trackPrivacy';
+import {
+  getActivePlaybackTimeSec,
+  resolveRecoveryTimeSec,
+} from './lib/playbackClock';
+import {
+  clearQueueItems,
+  commitTrackSelection,
+  createQueueState,
+  cycleRepeatMode,
+  getUpNextIds,
+  peekNextCandidate,
+  removeQueueItem,
+  replaceQueue,
+  serializeQueueState,
+  setRepeatMode,
+  setShuffleEnabled,
+  type CandidateDecision,
+  type CommitOptions,
+  type QueueState,
+} from './lib/queueController';
+import {
+  buildDurableLocalTrack,
+  computeLocalTrackIdentity,
+  ObjectUrlRegistry,
+} from './lib/localIdentity';
+import {
+  extractPersistedLocalMetadata,
+  hydrateLocalTrackFromMetadata,
+  localLibraryStore,
+} from './lib/localLibraryStore';
+import {
+  isDurableLocalId,
+  validateCustomPlaylists,
+  validateIdArray,
+  validatePersistedPlayerState,
+  validatePlaylistOverrides,
+  validateRecoveryRecord,
+  validateSavedTracks,
+  type PersistedPlayerStateV2,
+} from './lib/storageSchema';
+import { mergeCatalogTracks } from './lib/trackCatalog';
 import { youtubePlayerBridge } from './lib/youtubePlayer';
 import {
   fetchCuratedPlaylistTracks,
   fetchTrendingTracks,
-  importLocalAudioFiles,
   resolveOfficialAudioStream,
 } from './lib/musicService';
 import { BentoChapter } from './components/chapters/BentoChapter';
@@ -50,7 +95,6 @@ import type {
   PlaybackState,
   Playlist,
   PlaylistId,
-  RepeatMode,
   ScrollState,
   ThemeMode,
   Track,
@@ -97,44 +141,23 @@ const CUSTOM_PLAYLIST_PALETTES = [
   },
 ];
 
-interface PersistedPlayerState {
-  activePlaylistId?: PlaylistId;
-  queueIds?: TrackId[];
-  shuffle?: boolean;
-  repeat?: RepeatMode;
-  automixEnabled?: boolean;
-  volume?: number;
-  spatialEnabled?: boolean;
-  eq?: Partial<EqSettings>;
-}
-
 function readPersistedLikedIds(): Set<TrackId> {
   if (typeof window === 'undefined') return new Set<TrackId>();
   try {
     const raw = window.localStorage.getItem(LIKED_STORAGE_KEY);
     if (!raw) return new Set<TrackId>();
-    const parsed = JSON.parse(raw) as unknown;
-    if (Array.isArray(parsed)) {
-      return new Set<TrackId>(
-        parsed.filter(
-          (id): id is TrackId =>
-            typeof id === 'string' && !id.startsWith('local-')
-        )
-      );
-    }
+    return new Set<TrackId>(validateIdArray(JSON.parse(raw)).value);
   } catch {
-    // Ignore storage read failure
+    return new Set<TrackId>();
   }
-  return new Set<TrackId>();
 }
 
-function readPersistedPlayerState(): PersistedPlayerState {
+function readPersistedPlayerState(): PersistedPlayerStateV2 {
   if (typeof window === 'undefined') return {};
   try {
     const raw = window.localStorage.getItem(PLAYER_STATE_STORAGE_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as PersistedPlayerState;
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    return validatePersistedPlayerState(JSON.parse(raw)).value;
   } catch {
     return {};
   }
@@ -145,24 +168,7 @@ function readPersistedCustomPlaylists(): Playlist[] {
   try {
     const raw = window.localStorage.getItem(CUSTOM_PLAYLISTS_STORAGE_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (p): p is Playlist =>
-          Boolean(p) &&
-          typeof p === 'object' &&
-          typeof (p as Playlist).id === 'string' &&
-          typeof (p as Playlist).title === 'string' &&
-          Array.isArray((p as Playlist).trackIds)
-      )
-      .map((p) => ({
-        ...p,
-        isCustom: true,
-        trackIds: p.trackIds.filter(
-          (id): id is TrackId => typeof id === 'string' && !id.startsWith('local-')
-        ),
-      }));
+    return validateCustomPlaylists(JSON.parse(raw)).value;
   } catch {
     return [];
   }
@@ -173,19 +179,7 @@ function readPersistedPlaylistTrackOverrides(): Record<PlaylistId, TrackId[]> {
   try {
     const raw = window.localStorage.getItem(PLAYLIST_TRACKS_STORAGE_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {};
-    }
-    const clean: Record<PlaylistId, TrackId[]> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (Array.isArray(v)) {
-        clean[k] = v.filter(
-          (id): id is TrackId => typeof id === 'string' && !id.startsWith('local-')
-        );
-      }
-    }
-    return clean;
+    return validatePlaylistOverrides(JSON.parse(raw)).value;
   } catch {
     return {};
   }
@@ -196,16 +190,7 @@ function readPersistedSavedTracks(): Track[] {
   try {
     const raw = window.localStorage.getItem(SAVED_TRACKS_STORAGE_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (t): t is Track =>
-        Boolean(t) &&
-        typeof t === 'object' &&
-        typeof (t as Track).id === 'string' &&
-        typeof (t as Track).title === 'string' &&
-        !(t as Track).id.startsWith('local-')
-    );
+    return validateSavedTracks(JSON.parse(raw)).value;
   } catch {
     return [];
   }
@@ -216,35 +201,22 @@ function readPlaybackRecovery(): PlaybackRecoveryRecord | null {
   try {
     const raw = window.localStorage.getItem(RECOVERY_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as PlaybackRecoveryRecord;
-    if (
-      parsed &&
-      parsed.track &&
-      typeof parsed.track.id === 'string' &&
-      !parsed.track.id.startsWith('local-') &&
-      typeof parsed.currentTimeSec === 'number' &&
-      parsed.currentTimeSec >= 0
-    ) {
-      return parsed;
-    }
+    return validateRecoveryRecord(JSON.parse(raw));
   } catch {
-    // ignore storage read error
+    return null;
   }
-  return null;
 }
 
 function savePlaybackRecovery(track: Track | null, currentTimeSec: number): void {
   if (typeof window === 'undefined') return;
   try {
-    if (
-      !track ||
-      track.source === 'local' ||
-      track.id.startsWith('local-') ||
-      track.isDemo
-    ) {
+    if (!track || track.isDemo || !Number.isFinite(currentTimeSec)) {
       return;
     }
-    // Strip volatile stream URL before saving; fresh URL resolved on resume
+    // F13: Allow durable local-v1-* IDs in recovery (metadata only, zero blob URLs)
+    if (track.id.startsWith('local-') && !isDurableLocalId(track.id)) {
+      return;
+    }
     const safeTrack: Track = {
       ...track,
       audioUrl: undefined,
@@ -306,7 +278,10 @@ export default function App() {
   const [localTracks, setLocalTracks] = useState<Track[]>([]);
   const [isLoadingTrending, setIsLoadingTrending] = useState(true);
   const [lyricsLoading, setLyricsLoading] = useState(false);
-  const [lyricsRetryTick, setLyricsRetryTick] = useState(0);
+  const [lyricsRetryTarget, setLyricsRetryTarget] = useState<{
+    trackId: TrackId;
+    tick: number;
+  } | null>(null);
   const [playbackNotice, setPlaybackNotice] = useState<string | null>(null);
 
   const [customPlaylists, setCustomPlaylists] = useState<Playlist[]>(() =>
@@ -342,12 +317,28 @@ export default function App() {
   const [activePlaylistId, setActivePlaylistId] = useState<PlaylistId>(
     () => initialPlayerState.activePlaylistId ?? 'midnight-coding'
   );
-  const [queueIds, setQueueIds] = useState<TrackId[]>(() => {
-    const persisted = initialPlayerState.queueIds?.filter((id) =>
-      STUDIO_TRACK_IDS.has(id)
-    );
-    return persisted && persisted.length > 0 ? persisted : DEFAULT_QUEUE_IDS;
+  const [queueState, setQueueState] = useState<QueueState>(() => {
+    if (initialPlayerState.queueState) {
+      return {
+        ...initialPlayerState.queueState,
+        activeTrackId:
+          initialRecovery?.track.id ??
+          initialPlayerState.queueState.activeTrackId,
+      };
+    }
+    const persisted = initialPlayerState.queueIds ?? [];
+    const initialQueue =
+      persisted.length > 0 ? persisted : DEFAULT_QUEUE_IDS;
+    return createQueueState({
+      queueIds: initialQueue,
+      activeTrackId: initialRecovery?.track.id ?? null,
+      shuffle: initialPlayerState.shuffle ?? false,
+      repeat: initialPlayerState.repeat ?? 'all',
+    });
   });
+  const queueIds = queueState.queueIds;
+  const shuffle = queueState.shuffle;
+  const repeat = queueState.repeat;
   const [likedTrackIds, setLikedTrackIds] = useState<Set<TrackId>>(() =>
     readPersistedLikedIds()
   );
@@ -355,12 +346,6 @@ export default function App() {
   // Neutral DSP by default: spatial OFF, flat EQ 0dB
   const [spatialEnabled, setSpatialEnabled] = useState(
     () => initialPlayerState.spatialEnabled ?? false
-  );
-  const [shuffle, setShuffle] = useState(
-    () => initialPlayerState.shuffle ?? false
-  );
-  const [repeat, setRepeat] = useState<RepeatMode>(
-    () => initialPlayerState.repeat ?? 'all'
   );
   const [automixEnabled, setAutomixEnabled] = useState<boolean>(
     () => initialPlayerState.automixEnabled ?? false
@@ -413,11 +398,32 @@ export default function App() {
     velocity: 0,
     chapter: 0,
   });
-  const objectUrlsRef = useRef<string[]>([]);
+  const objectUrlRegistryRef = useRef<ObjectUrlRegistry>(new ObjectUrlRegistry());
+  const localHydrationDoneRef = useRef(false);
+  const hasRestoredQueueRef = useRef<boolean>(
+    Boolean(
+      initialPlayerState.queueState?.queueIds?.some((id) => !STUDIO_TRACK_IDS.has(id)) ||
+        initialPlayerState.queueIds?.some((id) => !STUDIO_TRACK_IDS.has(id))
+    )
+  );
   const preloadedForTrackRef = useRef<string | null>(null);
   const crossfadedForTrackRef = useRef<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const playRequestIdRef = useRef<number>(0);
+  const lyricsRequestIdRef = useRef<number>(0);
+  const lastEndedReqIdRef = useRef<number>(-1);
+  const queueStateRef = useRef<QueueState>(queueState);
+  queueStateRef.current = queueState;
+
+  const commitQueue = useCallback(
+    (updater: (prev: QueueState) => QueueState) => {
+      const next = updater(queueStateRef.current);
+      queueStateRef.current = next;
+      setQueueState(next);
+      return next;
+    },
+    []
+  );
 
   const showNotice = useCallback((msg: string) => {
     setPlaybackNotice(msg);
@@ -434,6 +440,20 @@ export default function App() {
     () => new Map(catalogTracks.map((t) => [t.id, t])),
     [catalogTracks]
   );
+  const tracksByIdRef = useRef(tracksById);
+  tracksByIdRef.current = tracksById;
+
+  const isPlayableTrack = (t: Track | undefined): boolean =>
+    Boolean(
+      t &&
+        !t.isDemo &&
+        (Boolean(t.audioUrl) || (t.provider === 'ytmusic' && Boolean(t.videoId)))
+    );
+
+  const isTrackIdPlayable = useCallback(
+    (id: TrackId): boolean => isPlayableTrack(tracksByIdRef.current.get(id)),
+    []
+  );
 
   const playlists = useMemo<Playlist[]>(() => {
     const builtIns = PLAYLISTS.map((pl) => ({
@@ -446,13 +466,27 @@ export default function App() {
     return [...builtIns, ...customPlaylists];
   }, [curatedTrackIdsByPlaylist, customPlaylists, playlistTrackOverrides]);
 
+  // F29: Keep protected catalog IDs synchronized so bounding never evicts live references
+  useEffect(() => {
+    const next = new Set<TrackId>(STUDIO_TRACK_IDS);
+    if (queueState.activeTrackId) next.add(queueState.activeTrackId);
+    for (const id of queueState.queueIds) next.add(id);
+    for (const id of queueState.history) next.add(id);
+    for (const id of likedTrackIds) next.add(id);
+    for (const pl of playlists) {
+      for (const id of pl.trackIds) next.add(id);
+    }
+    protectedIdsRef.current = next;
+  }, [likedTrackIds, playlists, queueState.activeTrackId, queueState.history, queueState.queueIds]);
+
   const upNextTracks = useMemo<Track[]>(() => {
-    const idx = activeTrackId ? queueIds.indexOf(activeTrackId) : -1;
-    const slice = idx >= 0 ? queueIds.slice(idx + 1) : queueIds;
-    return slice
+    const ids = getUpNextIds(queueState, (id) =>
+      isPlayableTrack(tracksById.get(id))
+    );
+    return ids
       .map((id) => tracksById.get(id))
       .filter((t): t is Track => Boolean(t));
-  }, [activeTrackId, queueIds, tracksById]);
+  }, [queueState, tracksById]);
 
   const orderedShowcaseTracks = useMemo(() => {
     const source = trendingTracks.length >= 3 ? trendingTracks : TRACKS;
@@ -469,13 +503,6 @@ export default function App() {
     [activeTrackId, tracksById]
   );
 
-  const isPlayableTrack = (t: Track | undefined): boolean =>
-    Boolean(
-      t &&
-        !t.isDemo &&
-        (Boolean(t.audioUrl) || (t.provider === 'ytmusic' && Boolean(t.videoId)))
-    );
-
   const playableTracks = useMemo(
     () => catalogTracks.filter((t) => isPlayableTrack(t)),
     [catalogTracks]
@@ -483,13 +510,12 @@ export default function App() {
 
   const canPlay = Boolean(activeTrack) || playableTracks.length > 0;
 
+  const protectedIdsRef = useRef<Set<TrackId>>(new Set(STUDIO_TRACK_IDS));
   const registerTracks = useCallback((incoming: Track[]) => {
     if (incoming.length === 0) return;
-    setCatalogTracks((prev) => {
-      const existing = new Set(prev.map((t) => t.id));
-      const additions = incoming.filter((t) => !existing.has(t.id));
-      return additions.length > 0 ? [...prev, ...additions] : prev;
-    });
+    setCatalogTracks((prev) =>
+      mergeCatalogTracks(prev, incoming, protectedIdsRef.current)
+    );
   }, []);
 
   // Fetch Audius trending tracks on mount (never autoplays)
@@ -503,10 +529,15 @@ export default function App() {
         if (fetched.length > 0) {
           setTrendingTracks(fetched);
           registerTracks(fetched);
-          setQueueIds((prev) =>
-            prev.some((id) => !STUDIO_TRACK_IDS.has(id))
+          commitQueue((prev) =>
+            hasRestoredQueueRef.current ||
+            prev.queueIds.some((id) => !STUDIO_TRACK_IDS.has(id))
               ? prev
-              : fetched.map((t) => t.id)
+              : replaceQueue(
+                  prev,
+                  fetched.map((t) => t.id),
+                  isTrackIdPlayable
+                )
           );
         }
       })
@@ -554,36 +585,80 @@ export default function App() {
   }, [registerTracks]);
 
   // Fetch verified lyrics on track change (LRCLIB exact -> LRCLIB search -> Clashgram)
+  // F21: Retry tick is strictly scoped per trackId so retrying A never bypasses cache for B.
   const handleRetryLyrics = useCallback(() => {
     if (!activeTrack) return;
+    // F04 Privacy Guard: never retry remote lyrics lookup for local/unclassified tracks
+    if (!isExternalEnrichmentAllowed(activeTrack)) {
+      setLyricsLoading(false);
+      return;
+    }
+    const targetId = activeTrack.id;
     clearLyricsCacheForTrack(
       buildLyricsCacheKey({
-        trackId: activeTrack.id,
+        trackId: targetId,
         title: activeTrack.title,
         artist: activeTrack.artist,
       })
     );
     const resetTrack = (list: Track[]) =>
       list.map((t) =>
-        t.id === activeTrack.id
+        t.id === targetId
           ? { ...t, lyrics: [], lyricsSource: undefined, lyricsStatus: 'idle' as const }
           : t
       );
     setCatalogTracks(resetTrack);
     setTrendingTracks(resetTrack);
     setLocalTracks(resetTrack);
-    setLyricsRetryTick((n) => n + 1);
+    setLyricsRetryTarget((prev) => ({
+      trackId: targetId,
+      tick: prev?.trackId === targetId ? prev.tick + 1 : 1,
+    }));
   }, [activeTrack]);
 
+  // F21: Stable primitive keys prevent mutable activeTrack object patches from re-triggering fetches.
+  const activeLyricsTrackId = activeTrack?.id ?? null;
+  const activeLyricsTitle = activeTrack?.title ?? '';
+  const activeLyricsArtist = activeTrack?.artist ?? '';
+  const activeLyricsAlbum = activeTrack?.album ?? '';
+  const activeLyricsDuration = activeTrack?.durationSec ?? 0;
+  const activeLyricsProvider = activeTrack?.provider;
+  const activeLyricsSource = activeTrack?.source;
+  const activeLyricsAudioUrl = activeTrack?.audioUrl;
+  const activeLyricsIsDemo = activeTrack?.isDemo;
+  const activeLyricsStatus = activeTrack?.lyricsStatus;
+  const activeRetryTick =
+    activeLyricsTrackId && lyricsRetryTarget?.trackId === activeLyricsTrackId
+      ? lyricsRetryTarget.tick
+      : 0;
+
   useEffect(() => {
-    if (!activeTrack) {
+    // Invalidate any prior in-flight lyrics lookup when selection changes
+    const reqId = ++lyricsRequestIdRef.current;
+
+    if (!activeLyricsTrackId) {
       setLyricsLoading(false);
       return;
     }
+    // F04 Privacy Guard: block automatic remote lyrics lookup for local/unclassified tracks
     if (
-      activeTrack.lyricsStatus === 'ready' ||
-      activeTrack.lyricsStatus === 'instrumental' ||
-      activeTrack.lyricsStatus === 'empty'
+      !isExternalEnrichmentAllowed({
+        id: activeLyricsTrackId,
+        provider: activeLyricsProvider,
+        source: activeLyricsSource,
+        audioUrl: activeLyricsAudioUrl,
+        isDemo: activeLyricsIsDemo,
+      })
+    ) {
+      setLyricsLoading(false);
+      return;
+    }
+    // F21: Treat ready, instrumental, empty, AND error as settled states (no auto-retry loops).
+    if (
+      activeLyricsStatus === 'ready' ||
+      activeLyricsStatus === 'instrumental' ||
+      activeLyricsStatus === 'empty' ||
+      activeLyricsStatus === 'error'
     ) {
       setLyricsLoading(false);
       return;
@@ -591,19 +666,30 @@ export default function App() {
 
     const controller = new AbortController();
     setLyricsLoading(true);
-    const targetId = activeTrack.id;
+    const targetId = activeLyricsTrackId;
+    const isExplicitRetry = activeRetryTick > 0;
+    if (isExplicitRetry) {
+      // Consume the retry flag immediately so unrelated re-renders never bypass cache again
+      setLyricsRetryTarget((prev) =>
+        prev?.trackId === targetId && prev.tick === activeRetryTick ? null : prev
+      );
+    }
 
     fetchSyncedLyrics({
-      trackId: activeTrack.id,
-      title: activeTrack.title,
-      artist: activeTrack.artist,
-      album: activeTrack.album,
-      durationSec: activeTrack.durationSec,
-      bypassCache: lyricsRetryTick > 0,
+      trackId: targetId,
+      title: activeLyricsTitle,
+      artist: activeLyricsArtist,
+      album: activeLyricsAlbum,
+      durationSec: activeLyricsDuration,
+      provider: activeLyricsProvider,
+      source: activeLyricsSource,
+      audioUrl: activeLyricsAudioUrl,
+      isDemo: activeLyricsIsDemo,
+      bypassCache: isExplicitRetry,
       signal: controller.signal,
     })
       .then((result) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || lyricsRequestIdRef.current !== reqId) return;
 
         const patchTrack = (list: Track[]) =>
           list.map((t) =>
@@ -622,16 +708,64 @@ export default function App() {
         setLocalTracks(patchTrack);
       })
       .catch(() => {
-        // Abort / error ignored
+        if (controller.signal.aborted || lyricsRequestIdRef.current !== reqId) return;
+        const patchErr = (list: Track[]) =>
+          list.map((t) =>
+            t.id === targetId
+              ? { ...t, lyrics: [], lyricsSource: 'none' as const, lyricsStatus: 'error' as const }
+              : t
+          );
+        setCatalogTracks(patchErr);
+        setTrendingTracks(patchErr);
+        setLocalTracks(patchErr);
       })
       .finally(() => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && lyricsRequestIdRef.current === reqId) {
           setLyricsLoading(false);
         }
       });
 
     return () => controller.abort();
-  }, [activeTrack, lyricsRetryTick]);
+  }, [
+    activeLyricsTrackId,
+    activeLyricsTitle,
+    activeLyricsArtist,
+    activeLyricsAlbum,
+    activeLyricsDuration,
+    activeLyricsProvider,
+    activeLyricsSource,
+    activeLyricsAudioUrl,
+    activeLyricsIsDemo,
+    activeLyricsStatus,
+    activeRetryTick,
+  ]);
+
+  // F13: Hydrate minimal local track metadata from IndexedDB (metadata only, zero autoplay)
+  useEffect(() => {
+    let cancelled = false;
+    void localLibraryStore
+      .getAll()
+      .then((records) => {
+        if (cancelled) return;
+        if (records.length > 0) {
+          const hydrated = records.map(hydrateLocalTrackFromMetadata);
+          setLocalTracks((prev) => {
+            const seen = new Set(prev.map((t) => t.id));
+            const additions = hydrated.filter((t) => !seen.has(t.id));
+            return additions.length > 0 ? [...prev, ...additions] : prev;
+          });
+          registerTracks(hydrated);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          localHydrationDoneRef.current = true;
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [registerTracks]);
 
   // Revoke object URLs and release engine on unmount
   useEffect(() => {
@@ -639,9 +773,9 @@ export default function App() {
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
       }
-      for (const url of objectUrlsRef.current) {
-        URL.revokeObjectURL(url);
-      }
+      objectUrlRegistryRef.current.revokeAll();
+      playRequestIdRef.current += 1;
+      youtubePlayerBridge.dispose();
       audioEngine.stop();
     };
   }, []);
@@ -656,11 +790,11 @@ export default function App() {
     }
   }, [theme]);
 
-  // Liked songs & custom playlist persistence
+  // Liked songs & custom playlist persistence (preserves durable local-v1-* IDs)
   useEffect(() => {
     try {
       const persistable = Array.from(likedTrackIds).filter(
-        (id) => !id.startsWith('local-')
+        (id) => !id.startsWith('local-') || isDurableLocalId(id)
       );
       window.localStorage.setItem(
         LIKED_STORAGE_KEY,
@@ -675,7 +809,9 @@ export default function App() {
     try {
       const serializableCustom = customPlaylists.map((pl) => ({
         ...pl,
-        trackIds: pl.trackIds.filter((id) => !id.startsWith('local-')),
+        trackIds: pl.trackIds.filter(
+          (id) => !id.startsWith('local-') || isDurableLocalId(id)
+        ),
       }));
       window.localStorage.setItem(
         CUSTOM_PLAYLISTS_STORAGE_KEY,
@@ -696,10 +832,18 @@ export default function App() {
         .filter(
           (t) =>
             referencedIds.has(t.id) &&
-            !t.id.startsWith('local-') &&
+            (!t.id.startsWith('local-') || isDurableLocalId(t.id)) &&
             !STUDIO_TRACK_IDS.has(t.id)
         )
-        .map((t) => ({ ...t, lyrics: [], lyricsStatus: undefined }));
+        .map((t) => ({
+          ...t,
+          audioUrl:
+            typeof t.audioUrl === 'string' && !t.audioUrl.startsWith('blob:')
+              ? t.audioUrl
+              : undefined,
+          lyrics: [],
+          lyricsStatus: undefined,
+        }));
       window.localStorage.setItem(
         SAVED_TRACKS_STORAGE_KEY,
         JSON.stringify(tracksToPersist)
@@ -715,16 +859,17 @@ export default function App() {
     playlists,
   ]);
 
-  // Player preferences persistence (never auto-starts)
+  // Player preferences & full serializable QueueState persistence (never auto-starts)
   useEffect(() => {
     try {
-      const persistableQueue = queueIds.filter((id) =>
-        STUDIO_TRACK_IDS.has(id)
+      const persistableQueue = queueIds.filter(
+        (id) => !id.startsWith('local-') || isDurableLocalId(id)
       );
-      const payload: PersistedPlayerState = {
+      const payload: PersistedPlayerStateV2 = {
         activePlaylistId,
         queueIds:
           persistableQueue.length > 0 ? persistableQueue : DEFAULT_QUEUE_IDS,
+        queueState: serializeQueueState(queueState),
         shuffle,
         repeat,
         automixEnabled,
@@ -744,6 +889,7 @@ export default function App() {
     automixEnabled,
     eq,
     queueIds,
+    queueState,
     repeat,
     shuffle,
     spatialEnabled,
@@ -753,7 +899,7 @@ export default function App() {
   // Periodic low-frequency (3s) + pagehide recovery saving (zero per-frame writes)
   useEffect(() => {
     const onPageHide = () => {
-      const t = audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+      const t = resolveRecoveryTimeSec(activeTrack, playbackTimeRef.current);
       savePlaybackRecovery(activeTrack, t);
     };
     window.addEventListener('pagehide', onPageHide);
@@ -761,7 +907,7 @@ export default function App() {
     let intervalId: number | null = null;
     if (isPlaying && activeTrack) {
       intervalId = window.setInterval(() => {
-        const t = audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+        const t = resolveRecoveryTimeSec(activeTrack, playbackTimeRef.current);
         savePlaybackRecovery(activeTrack, t);
       }, 3000);
     }
@@ -781,7 +927,8 @@ export default function App() {
     extractDominantAccent(
       activeTrack?.artworkUrl,
       fallbackA,
-      fallbackB
+      fallbackB,
+      isExternalArtworkAllowed(activeTrack, activeTrack?.artworkUrl)
     ).then((accent) => {
       if (cancelled) return;
       setDynamicAccent(accent);
@@ -893,37 +1040,25 @@ export default function App() {
     };
   }, [appMode, reducedMotion]);
 
-  const getNextTrackInQueue = useCallback(
-    (dir: 1 | -1): Track | null => {
-      if (!activeTrack) return null;
-      const streamableQueue = queueIds.filter((id) =>
-        isPlayableTrack(tracksById.get(id))
-      );
-      if (streamableQueue.length === 0) return null;
-
-      if (shuffle && streamableQueue.length > 1) {
-        const candidates = streamableQueue.filter((id) => id !== activeTrack.id);
-        const pick = candidates[Math.floor(Math.random() * candidates.length)];
-        return tracksById.get(pick) ?? null;
-      }
-
-      const idx = streamableQueue.indexOf(activeTrack.id);
-      const safeIdx = idx >= 0 ? idx : 0;
-      const rawNext = safeIdx + dir;
-
-      if (repeat === 'off' && (rawNext < 0 || rawNext >= streamableQueue.length)) {
-        return null;
-      }
-
-      const nextIdx = (rawNext + streamableQueue.length) % streamableQueue.length;
-      return tracksById.get(streamableQueue[nextIdx]) ?? null;
-    },
-    [activeTrack, queueIds, repeat, shuffle, tracksById]
+  const peekQueueCandidate = useCallback(
+    (dir: 1 | -1): CandidateDecision | null =>
+      peekNextCandidate(queueStateRef.current, isTrackIdPlayable, dir),
+    [isTrackIdPlayable]
   );
 
   // Explicit A. loadTrack(track) command: only for new tracks or fresh stream resolution
   const loadTrack = useCallback(
-    (track: Track, startAtSec = 0, autoPlay = true) => {
+    (
+      track: Track,
+      startAtSec = 0,
+      autoPlay = true,
+      queueCommitOpts?: CommitOptions
+    ) => {
+      // F08: Advance request generation before ANY early return (incl. local files)
+      const reqId = ++playRequestIdRef.current;
+      const expectedTrackId = track.id;
+      const expectedProvider = track.provider;
+
       setRecoveryResumeSec(null);
       playbackTimeRef.current = startAtSec;
       bufferedPctRef.current = 0;
@@ -932,9 +1067,14 @@ export default function App() {
       savePlaybackRecovery(track, startAtSec);
 
       if (track.provider === 'ytmusic') {
-        playRequestIdRef.current += 1;
-        audioEngine.pause();
+        // F08/F09: Stop (not pause) prior Web Audio deck so stale clock/audio never leaks
+        audioEngine.stop();
         youtubePlayerBridge.setVolume(isMuted ? 0 : volume);
+        if (track.videoId) {
+          commitQueue((prev) =>
+            commitTrackSelection(prev, track.id, isTrackIdPlayable, queueCommitOpts)
+          );
+        }
         void youtubePlayerBridge.loadTrack(track, startAtSec, autoPlay);
         return;
       }
@@ -943,17 +1083,27 @@ export default function App() {
       audioEngine.prepareOnUserGesture();
 
       if (track.source === 'local' || track.provider === 'local') {
-        audioEngine.loadTrack(track, startAtSec, autoPlay);
+        const ok = audioEngine.loadTrack(track, startAtSec, autoPlay);
+        if (ok) {
+          commitQueue((prev) =>
+            commitTrackSelection(prev, track.id, isTrackIdPlayable, queueCommitOpts)
+          );
+        }
         return;
       }
 
-      playRequestIdRef.current += 1;
-      const reqId = playRequestIdRef.current;
       audioEngine.notifyResolvingSource(track.id);
 
-      void resolveOfficialAudioStream(track).then(
-        ({ streamUrl, isFullStream, durationSec, bitrate, codecLabel }) => {
-          if (playRequestIdRef.current !== reqId) return;
+      void resolveOfficialAudioStream(track)
+        .then(({ streamUrl, isFullStream, durationSec, bitrate, codecLabel }) => {
+          // F08: Validate generation, trackId, AND provider before mutating any state or media
+          if (
+            playRequestIdRef.current !== reqId ||
+            track.id !== expectedTrackId ||
+            track.provider !== expectedProvider
+          ) {
+            return;
+          }
           if (!streamUrl) {
             setPlaybackState('error');
             showNotice(
@@ -979,11 +1129,29 @@ export default function App() {
             prev.map((t) => (t.id === track.id ? resolvedTrack : t))
           );
 
-          audioEngine.loadTrack(resolvedTrack, startAtSec, autoPlay);
-        }
-      );
+          const ok = audioEngine.loadTrack(resolvedTrack, startAtSec, autoPlay);
+          if (ok) {
+            commitQueue((prev) =>
+              commitTrackSelection(
+                prev,
+                resolvedTrack.id,
+                isTrackIdPlayable,
+                queueCommitOpts
+              )
+            );
+          }
+        })
+        .catch((err: unknown) => {
+          if (playRequestIdRef.current !== reqId) return;
+          setPlaybackState('error');
+          showNotice(
+            err instanceof Error
+              ? err.message
+              : `Unable to resolve stream for "${track.title}".`
+          );
+        });
     },
-    [isMuted, showNotice, volume]
+    [commitQueue, isMuted, isTrackIdPlayable, showNotice, volume]
   );
 
   // Subscribe to native media + YouTube player event state machines
@@ -1028,14 +1196,19 @@ export default function App() {
         )
       );
       setLocalTracks((prev) =>
-        prev.map((t) =>
-          t.id === targetId ? { ...t, durationSec: rounded } : t
-        )
+        prev.map((t) => {
+          if (t.id !== targetId) return t;
+          const updated = { ...t, durationSec: rounded };
+          if (isDurableLocalId(t.id)) {
+            void localLibraryStore.putMany([extractPersistedLocalMetadata(updated)]);
+          }
+          return updated;
+        })
       );
     });
 
     audioEngine.setOnPreviewFallback((failedTrack) => {
-      if (!failedTrack) return;
+      if (!failedTrack || failedTrack.id !== activeTrack?.id) return;
       const downgraded: Track = {
         ...failedTrack,
         durationSec: 30,
@@ -1051,6 +1224,7 @@ export default function App() {
     });
 
     audioEngine.setOnPlaybackError((failedTrack, reason) => {
+      if (failedTrack && activeTrack && failedTrack.id !== activeTrack.id) return;
       showNotice(
         failedTrack?.title
           ? `Unable to play "${failedTrack.title}": ${
@@ -1069,12 +1243,16 @@ export default function App() {
     };
   }, [activeTrack?.id, activeTrack?.provider, activeTrackId, recoveryResumeSec, showNotice]);
 
-  // Handle track end
+  // Handle track end (deduplicated per selection generation)
   const advanceTrackOnEnd = useCallback(() => {
     if (!activeTrack) {
       setPlaybackState('ended');
       return;
     }
+    const currentGen = playRequestIdRef.current;
+    if (lastEndedReqIdRef.current === currentGen) return;
+    lastEndedReqIdRef.current = currentGen;
+
     if (repeat === 'one') {
       if (activeTrack.provider === 'ytmusic') {
         youtubePlayerBridge.replayCurrentTrack();
@@ -1085,13 +1263,18 @@ export default function App() {
       setSeekVersion((v) => v + 1);
       return;
     }
-    const next = getNextTrackInQueue(1);
-    if (!next) {
+    const decision = peekQueueCandidate(1);
+    const next = decision ? tracksByIdRef.current.get(decision.trackId) ?? null : null;
+    if (!decision || !next) {
       setPlaybackState('ended');
       return;
     }
-    loadTrack(next, 0, true);
-  }, [activeTrack, getNextTrackInQueue, loadTrack, repeat]);
+    loadTrack(next, 0, true, {
+      entryId: decision.entryId,
+      mode: decision.reason === 'history' ? 'history' : 'advance',
+      fromHistoryIndex: decision.nextHistoryIndex,
+    });
+  }, [activeTrack, loadTrack, peekQueueCandidate, repeat]);
 
   useEffect(() => {
     audioEngine.setOnEnded(advanceTrackOnEnd);
@@ -1122,17 +1305,38 @@ export default function App() {
         remaining > 3.2 &&
         preloadedForTrackRef.current !== activeTrack.id
       ) {
-        const upcoming = getNextTrackInQueue(1);
-        if (upcoming && upcoming.id !== activeTrack.id) {
+        const decision = peekQueueCandidate(1);
+        const upcoming = decision
+          ? tracksByIdRef.current.get(decision.trackId) ?? null
+          : null;
+        if (decision && upcoming && canCrossfadeTracks(activeTrack, upcoming)) {
           preloadedForTrackRef.current = activeTrack.id;
-          void resolveOfficialAudioStream(upcoming).then(({ streamUrl }) => {
-            if (!streamUrl) return;
-            const resolvedUpcoming: Track = { ...upcoming, audioUrl: streamUrl };
-            setCatalogTracks((prev) =>
-              prev.map((t) => (t.id === upcoming.id ? resolvedUpcoming : t))
-            );
-            audioEngine.preloadNext(resolvedUpcoming);
-          });
+          const capturedReqId = playRequestIdRef.current;
+          const capturedQueueRev = decision.revision;
+          const capturedActiveId = activeTrack.id;
+          const capturedUpcomingId = upcoming.id;
+          const capturedUpcomingProvider = upcoming.provider;
+          void resolveOfficialAudioStream(upcoming)
+            .then(({ streamUrl }) => {
+              if (
+                playRequestIdRef.current !== capturedReqId ||
+                queueStateRef.current.revision !== capturedQueueRev ||
+                preloadedForTrackRef.current !== capturedActiveId ||
+                upcoming.id !== capturedUpcomingId ||
+                upcoming.provider !== capturedUpcomingProvider
+              ) {
+                return;
+              }
+              if (!streamUrl) return;
+              const resolvedUpcoming: Track = { ...upcoming, audioUrl: streamUrl };
+              setCatalogTracks((prev) =>
+                prev.map((t) => (t.id === upcoming.id ? resolvedUpcoming : t))
+              );
+              audioEngine.preloadNext(resolvedUpcoming);
+            })
+            .catch(() => {
+              // ignore stale/failed background preload
+            });
         }
       }
 
@@ -1141,16 +1345,35 @@ export default function App() {
         remaining > 0.15 &&
         crossfadedForTrackRef.current !== activeTrack.id
       ) {
-        const upcoming = getNextTrackInQueue(1);
-        if (upcoming && upcoming.id !== activeTrack.id) {
+        const decision = peekQueueCandidate(1);
+        const upcoming = decision
+          ? tracksByIdRef.current.get(decision.trackId) ?? null
+          : null;
+        if (decision && upcoming && canCrossfadeTracks(activeTrack, upcoming)) {
           crossfadedForTrackRef.current = activeTrack.id;
-          const ok = audioEngine.crossfadeTo(upcoming, 3.0);
-          if (ok) {
-            playbackTimeRef.current = 0;
-            setSeekVersion((v) => v + 1);
-            setActiveTrackId(upcoming.id);
-            return true;
-          }
+          const capturedReqId = playRequestIdRef.current;
+          const capturedQueueRev = decision.revision;
+          audioEngine.crossfadeTo(upcoming, 3.0, {
+            onCommitted: (committedTrack) => {
+              if (playRequestIdRef.current !== capturedReqId) return;
+              playbackTimeRef.current = 0;
+              setSeekVersion((v) => v + 1);
+              setActiveTrackId(committedTrack.id);
+              if (queueStateRef.current.revision === capturedQueueRev) {
+                commitQueue((prev) =>
+                  commitTrackSelection(prev, committedTrack.id, isTrackIdPlayable, {
+                    entryId: decision.entryId,
+                    mode: decision.reason === 'history' ? 'history' : 'automix',
+                    fromHistoryIndex: decision.nextHistoryIndex,
+                  })
+                );
+              }
+            },
+            onFailed: () => {
+              if (playRequestIdRef.current !== capturedReqId) return;
+              // Keep activeTrack A authoritative; allow natural end fallback
+            },
+          });
         }
       }
 
@@ -1159,18 +1382,12 @@ export default function App() {
 
     let rafId = 0;
     const tick = () => {
+      const nextTime = getActivePlaybackTimeSec(activeTrack, playbackTimeRef.current);
+      playbackTimeRef.current = nextTime;
       if (activeTrack.provider === 'ytmusic') {
-        const ytTime = youtubePlayerBridge.getPlaybackTimeSec();
-        if (ytTime !== null) {
-          playbackTimeRef.current = ytTime;
-          bufferedPctRef.current = youtubePlayerBridge.getBufferedPct();
-        }
-      } else {
-        const mediaTime = audioEngine.getPlaybackTimeSec();
-        if (mediaTime !== null) {
-          playbackTimeRef.current = mediaTime;
-          if (maybeTriggerAutomix(mediaTime)) return;
-        }
+        bufferedPctRef.current = youtubePlayerBridge.getBufferedPct();
+      } else if (maybeTriggerAutomix(nextTime)) {
+        return;
       }
       rafId = window.requestAnimationFrame(tick);
     };
@@ -1180,26 +1397,23 @@ export default function App() {
   }, [
     activeTrack,
     automixEnabled,
-    getNextTrackInQueue,
+    commitQueue,
     isPlaying,
+    isTrackIdPlayable,
+    peekQueueCandidate,
     repeat,
   ]);
 
   // Explicit B/C pause() and resume() — NEVER calls loadTrack when resuming loaded audio
   const pauseTrack = useCallback(() => {
     playRequestIdRef.current += 1;
-    if (activeTrack?.provider === 'ytmusic') {
-      const exactTime =
-        youtubePlayerBridge.getPlaybackTimeSec() ?? playbackTimeRef.current;
-      playbackTimeRef.current = exactTime;
-      youtubePlayerBridge.pause();
-      savePlaybackRecovery(activeTrack, exactTime);
-      setSeekVersion((v) => v + 1);
-      return;
-    }
-    const exactTime = audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+    const exactTime = resolveRecoveryTimeSec(activeTrack, playbackTimeRef.current);
     playbackTimeRef.current = exactTime;
-    audioEngine.pause();
+    if (activeTrack?.provider === 'ytmusic') {
+      youtubePlayerBridge.pause();
+    } else {
+      audioEngine.pause();
+    }
     savePlaybackRecovery(activeTrack, exactTime);
     setSeekVersion((v) => v + 1);
   }, [activeTrack]);
@@ -1231,8 +1445,9 @@ export default function App() {
 
   const handleTogglePlay = useCallback(() => {
     if (!activeTrack) {
+      const decision = peekQueueCandidate(1);
       const firstPlayable =
-        playableTracks.find((t) => queueIds.includes(t.id)) ??
+        (decision ? tracksByIdRef.current.get(decision.trackId) : undefined) ??
         playableTracks[0];
       if (!firstPlayable) {
         showNotice(
@@ -1240,7 +1455,10 @@ export default function App() {
         );
         return;
       }
-      loadTrack(firstPlayable, 0, true);
+      loadTrack(firstPlayable, 0, true, {
+        entryId: decision?.entryId,
+        mode: 'manual',
+      });
       return;
     }
 
@@ -1268,9 +1486,9 @@ export default function App() {
     isPlaying,
     loadTrack,
     pauseTrack,
+    peekQueueCandidate,
     playableTracks,
     playbackState,
-    queueIds,
     resumeTrack,
     showNotice,
   ]);
@@ -1296,7 +1514,11 @@ export default function App() {
       const chosen = tracksById.get(id);
       if (!chosen) return;
       if (customQueue && customQueue.length > 0) {
-        setQueueIds(customQueue);
+        commitQueue((prev) =>
+          replaceQueue(prev, customQueue, isTrackIdPlayable, {
+            activeTrackId: id,
+          })
+        );
       }
       if (chosen.isDemo && !chosen.audioUrl) {
         showNotice(
@@ -1314,11 +1536,13 @@ export default function App() {
         else resumeTrack();
         return;
       }
-      loadTrack(chosen, 0, autoplay);
+      loadTrack(chosen, 0, autoplay, { mode: 'manual' });
     },
     [
       activeTrackId,
+      commitQueue,
       isPlaying,
+      isTrackIdPlayable,
       loadTrack,
       pauseTrack,
       resumeTrack,
@@ -1329,37 +1553,98 @@ export default function App() {
 
   const handleImportLocalFiles = useCallback(
     (files: FileList | File[]) => {
-      const { tracks: imported, unsupportedFiles } = importLocalAudioFiles(files);
-      if (unsupportedFiles.length > 0) {
-        showNotice(
-          `Skipped unsupported audio format: ${unsupportedFiles[0]}`
-        );
+      const fileArray = Array.from(files);
+      const supported = fileArray.filter(
+        (file) =>
+          file.type.startsWith('audio/') ||
+          /\.(mp3|wav|flac|ogg|m4a|aac)$/i.test(file.name)
+      );
+      const unsupported = fileArray.filter((f) => !supported.includes(f));
+      if (unsupported.length > 0) {
+        showNotice(`Skipped unsupported audio format: ${unsupported[0].name}`);
       }
-      if (imported.length === 0) return;
+      if (supported.length === 0) return;
 
-      for (const t of imported) {
-        if (t.audioUrl) objectUrlsRef.current.push(t.audioUrl);
-      }
+      const defaultPalette = {
+        accentHex: '#10B981',
+        secondaryHex: '#8B5CF6',
+        gradient: 'linear-gradient(135deg, #064e3b 0%, #10b981 48%, #312e81 100%)',
+      };
 
-      setLocalTracks((prev) => [...imported, ...prev]);
-      setCatalogTracks((prev) => [...imported, ...prev]);
+      void Promise.all(
+        supported.map(async (file) => {
+          const identity = await computeLocalTrackIdentity(file);
+          const audioUrl = objectUrlRegistryRef.current.replace(identity.id, file);
+          const track = buildDurableLocalTrack(file, identity, audioUrl, defaultPalette);
+          return { track, file };
+        })
+      )
+        .then((items) => {
+          const importedTracks = items.map((x) => x.track);
+          // Persist minimal approved metadata (no blob URLs, paths, or audio bytes)
+          void localLibraryStore.putMany(
+            items.map((x) =>
+              extractPersistedLocalMetadata(x.track, x.file.size, x.file.lastModified)
+            )
+          );
 
-      const first = imported[0];
-      setQueueIds(imported.map((t) => t.id));
-      loadTrack(first, 0, true);
+          const mergeById = (prev: Track[]) => {
+            const byId = new Map(prev.map((t) => [t.id, t]));
+            for (const incoming of importedTracks) {
+              const existing = byId.get(incoming.id);
+              byId.set(
+                incoming.id,
+                existing
+                  ? {
+                      ...existing,
+                      ...incoming,
+                      durationSec:
+                        existing.durationSec > 0
+                          ? existing.durationSec
+                          : incoming.durationSec,
+                    }
+                  : incoming
+              );
+            }
+            return Array.from(byId.values());
+          };
+
+          setLocalTracks(mergeById);
+          setCatalogTracks(mergeById);
+
+          const first = importedTracks[0];
+          const dedupedIds = Array.from(new Set(importedTracks.map((t) => t.id)));
+          commitQueue((prev) =>
+            replaceQueue(
+              prev,
+              dedupedIds,
+              (id) => dedupedIds.includes(id) || isTrackIdPlayable(id),
+              { activeTrackId: first.id }
+            )
+          );
+          loadTrack(first, 0, true, { mode: 'manual' });
+        })
+        .catch(() => {
+          showNotice('Unable to import selected local audio file(s).');
+        });
     },
-    [loadTrack, showNotice]
+    [commitQueue, isTrackIdPlayable, loadTrack, showNotice]
   );
 
   // Separate D. nextTrack / previousTrack (always resets new track to 0:00)
   const handleStepTrack = useCallback(
     (dir: 1 | -1) => {
-      if (!activeTrack) return;
-      const next = getNextTrackInQueue(dir);
-      if (!next) return;
-      loadTrack(next, 0, isPlaying);
+      if (!activeTrack && dir === -1) return;
+      const decision = peekQueueCandidate(dir);
+      const next = decision ? tracksByIdRef.current.get(decision.trackId) ?? null : null;
+      if (!decision || !next) return;
+      loadTrack(next, 0, activeTrack ? isPlaying : false, {
+        entryId: decision.entryId,
+        mode: decision.reason === 'history' ? 'history' : 'advance',
+        fromHistoryIndex: decision.nextHistoryIndex,
+      });
     },
-    [activeTrack, getNextTrackInQueue, isPlaying, loadTrack]
+    [activeTrack, isPlaying, loadTrack, peekQueueCandidate]
   );
 
   const handleToggleSpatial = useCallback(() => {
@@ -1452,10 +1737,7 @@ export default function App() {
         }
         if (!activeTrack) return;
         e.preventDefault();
-        const liveSec =
-          (activeTrack.provider === 'ytmusic'
-            ? youtubePlayerBridge.getPlaybackTimeSec()
-            : audioEngine.getPlaybackTimeSec()) ?? playbackTimeRef.current;
+        const liveSec = getActivePlaybackTimeSec(activeTrack, playbackTimeRef.current);
         const delta = e.key === 'ArrowRight' ? 5 : -5;
         handleScrub(liveSec + delta);
       }
@@ -1568,27 +1850,26 @@ export default function App() {
     [activePlaylistId, showNotice]
   );
 
-  const handleRemoveFromQueue = useCallback((trackId: TrackId) => {
-    setQueueIds((prev) => {
-      const idx = prev.indexOf(trackId);
-      if (idx < 0) return prev;
-      return [...prev.slice(0, idx), ...prev.slice(idx + 1)];
-    });
-  }, []);
+  const handleRemoveFromQueue = useCallback(
+    (trackId: TrackId) => {
+      commitQueue((prev) => removeQueueItem(prev, { trackId }));
+    },
+    [commitQueue]
+  );
 
   const handleClearQueue = useCallback(() => {
-    setQueueIds(activeTrackId ? [activeTrackId] : []);
-  }, [activeTrackId]);
+    commitQueue((prev) => clearQueueItems(prev));
+  }, [commitQueue]);
 
   const handleToggleShuffle = useCallback(() => {
-    setShuffle((prev) => !prev);
-  }, []);
+    commitQueue((prev) =>
+      setShuffleEnabled(prev, !prev.shuffle, isTrackIdPlayable)
+    );
+  }, [commitQueue, isTrackIdPlayable]);
 
   const handleCycleRepeat = useCallback(() => {
-    setRepeat((prev) =>
-      prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off'
-    );
-  }, []);
+    commitQueue((prev) => setRepeatMode(prev, cycleRepeatMode(prev.repeat)));
+  }, [commitQueue]);
 
   const handleSelectMood = useCallback(
     (moodId: MoodPromptId) => {
@@ -1597,10 +1878,16 @@ export default function App() {
         (a, b) => b.moodAffinity[moodId] - a.moodAffinity[moodId]
       );
       if (ranked.length > 0) {
-        setQueueIds(ranked.map((t) => t.id));
+        commitQueue((prev) =>
+          replaceQueue(
+            prev,
+            ranked.map((t) => t.id),
+            isTrackIdPlayable
+          )
+        );
       }
     },
-    [playableTracks]
+    [commitQueue, isTrackIdPlayable, playableTracks]
   );
 
   const navigateToSection = useCallback(

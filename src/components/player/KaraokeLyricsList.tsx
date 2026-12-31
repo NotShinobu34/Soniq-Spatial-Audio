@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { AlertCircle, Disc3, Loader2, Music2, RotateCw } from 'lucide-react';
-import { audioEngine } from '../../lib/audioEngine';
-import type { LyricLine, LyricsSource, LyricsStatus } from '../../types/soniq';
+import { getActivePlaybackTimeSec } from '../../lib/playbackClock';
+import type { LyricLine, LyricsSource, LyricsStatus, Track } from '../../types/soniq';
 
 interface KaraokeLyricsListProps {
   trackId: string;
+  trackProvider?: Track['provider'];
   lyrics: LyricLine[];
   lyricsSource?: LyricsSource;
   lyricsStatus?: LyricsStatus;
@@ -21,6 +22,7 @@ interface KaraokeLyricsListProps {
 
 export function KaraokeLyricsList({
   trackId,
+  trackProvider,
   lyrics,
   lyricsSource,
   lyricsStatus = 'idle',
@@ -65,7 +67,10 @@ export function KaraokeLyricsList({
 
     const syncActiveLine = (forceScroll = false) => {
       const currentTime = isPlaying
-        ? audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current
+        ? getActivePlaybackTimeSec(
+            { id: trackId, provider: trackProvider },
+            playbackTimeRef.current
+          )
         : playbackTimeRef.current;
 
       let nextIdx = -1;

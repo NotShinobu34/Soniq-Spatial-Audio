@@ -675,12 +675,13 @@ export function createTrackFromLocalFile(file: File): Track {
     title = baseName.slice(separatorIdx + 3).trim() || title;
   }
 
-  const isVerifiedLossless = ext === 'FLAC' || ext === 'WAV';
   const palette = COVER_PALETTES[hashIndex(file.name, COVER_PALETTES.length)];
   const uniqueId = `local-${Date.now()}-${Math.random()
     .toString(36)
     .slice(2, 7)}`;
 
+  // F25: Do not claim unverified duration (200s), BPM, key, or lossless provenance
+  // purely from file extension before decoded metadata arrives.
   return {
     id: uniqueId,
     provider: 'local',
@@ -688,13 +689,13 @@ export function createTrackFromLocalFile(file: File): Track {
     title,
     artist,
     album: 'Local Device Library',
-    genre: isVerifiedLossless ? 'Local Lossless' : `Local ${ext}`,
-    moodLabel: isVerifiedLossless ? `${ext} · Verified Local` : `${ext} · Local Audio`,
-    bpm: estimateBpm(isVerifiedLossless ? 'ambient' : 'pop', file.name),
-    durationSec: 200,
-    bitrate: isVerifiedLossless ? `LOSSLESS · ${ext}` : `LOCAL · ${ext}`,
-    qualityKind: isVerifiedLossless ? 'lossless-local' : 'mp3-stream',
-    codecLabel: `${ext} (Local Device File)`,
+    genre: `Local ${ext}`,
+    moodLabel: `${ext} · Local Audio`,
+    bpm: 0,
+    durationSec: 0,
+    bitrate: `LOCAL · ${ext}`,
+    qualityKind: 'unknown',
+    codecLabel: `${ext} (unverified container)`,
     isPreview: false,
     isDemo: false,
     spatialProfile: 'Stereo / Local File',
@@ -702,7 +703,7 @@ export function createTrackFromLocalFile(file: File): Track {
     secondaryHex: palette.secondaryHex,
     coverGradient: palette.gradient,
     source: 'local',
-    keySignature: 'Local PCM',
+    keySignature: 'Unknown',
     audioUrl: objectUrl,
     moodAffinity: {
       'deep-focus': 90,

@@ -16,6 +16,12 @@ import {
   normalizeSearchText,
   scoreSearchTrack,
 } from './musicService';
+import {
+  buildEntityCacheKey,
+  buildSearchCacheKey,
+  buildSuggestionCacheKey,
+  normalizeLocaleCode,
+} from './searchContracts';
 
 export interface ProviderSearchParams {
   query: string;
@@ -286,6 +292,46 @@ function normalizeServerTrack(track: Track): Track {
   };
 }
 
+/**
+ * F02 Catalog Authorization Gate (independent of embed eligibility).
+ * Keeps undocumented YouTube Music catalog requests disabled on the client
+ * so neither /api/music/* nor stale caches are queried without authorization.
+ */
+export const YTMUSIC_CATALOG_ENABLED = false as const;
+
+export const YTMUSIC_CATALOG_DISABLED_MESSAGE =
+  'YouTube Music catalog access is disabled pending documented authorization.';
+
+function disabledYtSuggestionsResponse(): SearchSuggestionsResponse {
+  return {
+    query: '',
+    queries: [],
+    entities: [],
+    provider: 'ytmusic',
+    error: YTMUSIC_CATALOG_DISABLED_MESSAGE,
+  };
+}
+
+function disabledYtSearchResponse(type: SearchResultTypeFilter): SearchCatalogResponse {
+  return {
+    query: '',
+    type,
+    songs: [],
+    videos: [],
+    artists: [],
+    albums: [],
+    playlists: [],
+    topResult: null,
+    hasMore: false,
+    nextCursor: null,
+    providerStatus: {
+      ytmusic: 'error',
+      audius: 'skipped',
+      ytmusicError: YTMUSIC_CATALOG_DISABLED_MESSAGE,
+    },
+  };
+}
+
 export const ytMusicSearchProvider: SearchCatalogProvider = {
   id: 'ytmusic',
   label: 'YouTube Music (InnerTube)',
@@ -296,6 +342,9 @@ export const ytMusicSearchProvider: SearchCatalogProvider = {
     region: string,
     outerSignal?: AbortSignal
   ): Promise<SearchSuggestionsResponse> {
+    if (!YTMUSIC_CATALOG_ENABLED) {
+      return disabledYtSuggestionsResponse();
+    }
     const cleaned = query.normalize('NFKC').trim();
     if (!cleaned) {
       return {
@@ -306,7 +355,13 @@ export const ytMusicSearchProvider: SearchCatalogProvider = {
       };
     }
 
-    const cacheKey = `${region}:${cleaned.toLowerCase()}`;
+    const locale = normalizeLocaleCode('en');
+    const cacheKey = buildSuggestionCacheKey({
+      provider: 'ytmusic',
+      query: cleaned,
+      region,
+      locale,
+    });
     pruneCache(suggestCache, 160);
     const cached = suggestCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
@@ -367,6 +422,9 @@ export const ytMusicSearchProvider: SearchCatalogProvider = {
     region = 'IN',
     signal: outerSignal,
   }): Promise<SearchCatalogResponse> {
+    if (!YTMUSIC_CATALOG_ENABLED) {
+      return disabledYtSearchResponse(type);
+    }
     const cleaned = query.normalize('NFKC').trim();
     if (!cleaned && !cursor) {
       return {
@@ -384,7 +442,15 @@ export const ytMusicSearchProvider: SearchCatalogProvider = {
       };
     }
 
-    const cacheKey = `${region}:${type}:${cursor ?? ''}:${cleaned.toLowerCase()}`;
+    const locale = normalizeLocaleCode('en');
+    const cacheKey = buildSearchCacheKey({
+      provider: 'ytmusic',
+      query: cleaned,
+      type,
+      cursor,
+      region,
+      locale,
+    });
     pruneCache(searchCache, 120);
     if (!cursor) {
       const hit = searchCache.get(cacheKey);
@@ -493,7 +559,24 @@ export const ytMusicSearchProvider: SearchCatalogProvider = {
     region: string,
     outerSignal?: AbortSignal
   ): Promise<CatalogEntityDetailsResponse> {
-    const cacheKey = `${kind}:${id}`;
+    if (!YTMUSIC_CATALOG_ENABLED) {
+      return {
+        kind,
+        id: '',
+        title: '',
+        subtitle: '',
+        tracks: [],
+        error: YTMUSIC_CATALOG_DISABLED_MESSAGE,
+      };
+    }
+    const locale = normalizeLocaleCode('en');
+    const cacheKey = buildEntityCacheKey({
+      provider: 'ytmusic',
+      kind,
+      id,
+      region,
+      locale,
+    });
     pruneCache(entityCache, 80);
     const hit = entityCache.get(cacheKey);
     if (hit && hit.expiresAt > Date.now()) {
@@ -561,7 +644,7 @@ export const audiusSearchProvider: SearchCatalogProvider = {
     const entities: AutocompleteEntitySuggestion[] = tracks.map((track) => ({
       id: track.id,
       kind: 'song',
-      provider: 'ytmusic', // shape-compatible entity card
+      provider: 'audius',
       title: track.title,
       subtitle: track.artist,
       artworkUrl: track.artworkUrl,
@@ -664,6 +747,13 @@ export async function fetchUnifiedSuggestions(
       provider: 'fallback',
     };
   }
+  if (scope === 'ytmusic') {
+    // Do NOT forward YT-only requests to Audius when YT catalog is disabled
+    return ytMusicSearchProvider.suggest(query, region, signal);
+  }
+  if (!YTMUSIC_CATALOG_ENABLED) {
+    return audiusSearchProvider.suggest(query, region, signal);
+  }
   const ytRes = await ytMusicSearchProvider.suggest(query, region, signal);
   if (ytRes.queries.length > 0 || ytRes.entities.length > 0) {
     return ytRes;
@@ -703,6 +793,25 @@ export async function unifiedCatalogSearch(
   }
 
   if (cursor) {
+    if (scope === 'audius' || !YTMUSIC_CATALOG_ENABLED) {
+      return {
+        query: '',
+        type,
+        songs: [],
+        videos: [],
+        artists: [],
+        albums: [],
+        playlists: [],
+        topResult: null,
+        hasMore: false,
+        nextCursor: null,
+        providerStatus: {
+          ytmusic: YTMUSIC_CATALOG_ENABLED ? 'skipped' : 'error',
+          audius: 'skipped',
+          ytmusicError: YTMUSIC_CATALOG_ENABLED ? null : YTMUSIC_CATALOG_DISABLED_MESSAGE,
+        },
+      };
+    }
     return ytMusicSearchProvider.search({
       query,
       type,
@@ -720,11 +829,65 @@ export async function unifiedCatalogSearch(
     return audiusSearchProvider.search({ query, type, region, signal });
   }
 
-  // Primary: YouTube Music (InnerTube) + Secondary: Audius in parallel
-  const [ytRes, audiusRes] = await Promise.all([
+  if (!YTMUSIC_CATALOG_ENABLED) {
+    const audiusRes = await audiusSearchProvider.search({ query, type, region, signal });
+    return {
+      ...audiusRes,
+      providerStatus: {
+        ytmusic: 'skipped',
+        audius: audiusRes.providerStatus.audius,
+        ytmusicError: YTMUSIC_CATALOG_DISABLED_MESSAGE,
+        audiusError: audiusRes.providerStatus.audiusError,
+      },
+    };
+  }
+
+  // Primary: YouTube Music (InnerTube) + Secondary: Audius in parallel (F18: isolate failures)
+  const [ytSettled, audiusSettled] = await Promise.allSettled([
     ytMusicSearchProvider.search({ query, type, region, signal }),
     audiusSearchProvider.search({ query, type, region, signal }),
   ]);
+
+  const ytRes: SearchCatalogResponse =
+    ytSettled.status === 'fulfilled'
+      ? ytSettled.value
+      : {
+          query,
+          type,
+          songs: [],
+          videos: [],
+          artists: [],
+          albums: [],
+          playlists: [],
+          topResult: null,
+          hasMore: false,
+          nextCursor: null,
+          providerStatus: {
+            ytmusic: 'error',
+            audius: 'skipped',
+            ytmusicError: 'YouTube Music search failed.',
+          },
+        };
+  const audiusRes: SearchCatalogResponse =
+    audiusSettled.status === 'fulfilled'
+      ? audiusSettled.value
+      : {
+          query,
+          type,
+          songs: [],
+          videos: [],
+          artists: [],
+          albums: [],
+          playlists: [],
+          topResult: null,
+          hasMore: false,
+          nextCursor: null,
+          providerStatus: {
+            ytmusic: 'skipped',
+            audius: 'error',
+            audiusError: 'Audius search failed.',
+          },
+        };
 
   const seenSongs = new Set<string>();
   const combinedSongs: Track[] = [];

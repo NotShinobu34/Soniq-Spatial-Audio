@@ -1,7 +1,21 @@
 import type { PlaybackState, Track } from '../types/soniq';
 import type { PlaybackSnapshot } from './audioEngine';
 
-interface YTPlayerInstance {
+/**
+ * F03 Containment Flag: Real embedded YouTube playback remains disabled for
+ * release while the host viewport (212x119 CSS px) is below YouTube's
+ * documented 200x200 minimum player size. Independent of catalog access.
+ */
+export const YOUTUBE_EMBED_RELEASE_ALLOWED = false as const;
+
+export const YOUTUBE_EMBED_DISABLED_MESSAGE =
+  'Embedded YouTube playback is disabled pending minimum player size compliance (200x200px required).';
+
+const YT_SCRIPT_SRC = 'https://www.youtube.com/iframe_api';
+const DEFAULT_SCRIPT_TIMEOUT_MS = 10_000;
+const DEFAULT_READY_TIMEOUT_MS = 8_000;
+
+export interface YTPlayerInstance {
   cueVideoById: (args: { videoId: string; startSeconds?: number }) => void;
   loadVideoById: (args: { videoId: string; startSeconds?: number }) => void;
   playVideo: () => void;
@@ -17,7 +31,7 @@ interface YTPlayerInstance {
   destroy: () => void;
 }
 
-interface YTNamespace {
+export interface YTNamespace {
   Player: new (
     elementId: string | HTMLElement,
     options: {
@@ -28,7 +42,7 @@ interface YTNamespace {
       events?: {
         onReady?: (event: { target: YTPlayerInstance }) => void;
         onStateChange?: (event: { data: number; target: YTPlayerInstance }) => void;
-        onError?: (event: { data: number }) => void;
+        onError?: (event: { data: number; target?: YTPlayerInstance }) => void;
       };
     }
   ) => YTPlayerInstance;
@@ -49,20 +63,60 @@ declare global {
   }
 }
 
+interface PendingIntent {
+  sessionId: number;
+  track: Track;
+  videoId: string;
+  startSec: number;
+  autoplay: boolean;
+}
+
+export interface YouTubeBridgeTestDeps {
+  allowSimulatedTransport: true;
+  scriptTimeoutMs?: number;
+  readyTimeoutMs?: number;
+  loadApiImpl?: () => Promise<YTNamespace>;
+}
+
+/**
+ * F07 & F10 hardened YouTube IFrame bridge.
+ *
+ * - Production singleton (`youtubePlayerBridge`) ALWAYS enforces
+ *   `YOUTUBE_EMBED_RELEASE_ALLOWED === false` with zero runtime/env/query bypass.
+ * - Serializes initialization through one shared `initPromise` per live player.
+ * - Uses neutral initial state (never binds track A as autoplaying initial video).
+ * - Applies only the newest eligible intent after `onReady`.
+ * - Guards all events by player instance identity AND current media identity.
+ * - Enforces separate script-load and player-ready deadlines and clears owned
+ *   timers, listeners, polling, failed Soniq-owned scripts, and obsolete players.
+ */
 export class YouTubePlayerBridge {
   private static instance: YouTubePlayerBridge | null = null;
 
+  private readonly allowSimulatedTransport: boolean;
+  private readonly scriptTimeoutMs: number;
+  private readonly readyTimeoutMs: number;
+  private readonly loadApiImpl?: () => Promise<YTNamespace>;
+
   private apiPromise: Promise<YTNamespace> | null = null;
+  private initPromise: Promise<void> | null = null;
+  private initGen = 0;
+  private ownedScriptEl: HTMLScriptElement | null = null;
+  private readyTimer: number | null = null;
+  private apiTimer: number | null = null;
+  private readyResolver: { resolve: () => void; reject: (err: Error) => void } | null = null;
+
   private player: YTPlayerInstance | null = null;
   private containerEl: HTMLElement | null = null;
   private ready = false;
 
   private currentTrack: Track | null = null;
   private currentVideoId: string | null = null;
-  private pendingStartSec = 0;
-  private pendingAutoplay = false;
+  private pendingIntent: PendingIntent | null = null;
+  private endedForSessionId = -1;
   private volume = 0.85;
   private sessionId = 0;
+
   private snapshot: PlaybackSnapshot = {
     state: 'idle',
     trackId: null,
@@ -77,11 +131,22 @@ export class YouTubePlayerBridge {
   private onEndedCallback: (() => void) | null = null;
   private pollTimer: number | null = null;
 
+  constructor(deps?: YouTubeBridgeTestDeps) {
+    this.allowSimulatedTransport = Boolean(deps?.allowSimulatedTransport);
+    this.scriptTimeoutMs = deps?.scriptTimeoutMs ?? DEFAULT_SCRIPT_TIMEOUT_MS;
+    this.readyTimeoutMs = deps?.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+    this.loadApiImpl = deps?.loadApiImpl;
+  }
+
   static getInstance(): YouTubePlayerBridge {
     if (!YouTubePlayerBridge.instance) {
       YouTubePlayerBridge.instance = new YouTubePlayerBridge();
     }
     return YouTubePlayerBridge.instance;
+  }
+
+  private isEmbedPermitted(): boolean {
+    return YOUTUBE_EMBED_RELEASE_ALLOWED || this.allowSimulatedTransport;
   }
 
   setOnStateChange(cb: ((snap: PlaybackSnapshot) => void) | null): void {
@@ -111,7 +176,8 @@ export class YouTubePlayerBridge {
         const frac = this.player.getVideoLoadedFraction();
         this.snapshot = {
           ...this.snapshot,
-          currentTimeSec: Number.isFinite(cur) ? cur : this.snapshot.currentTimeSec,
+          currentTimeSec:
+            Number.isFinite(cur) && cur >= 0 ? cur : this.snapshot.currentTimeSec,
           durationSec:
             Number.isFinite(dur) && dur > 0
               ? dur
@@ -133,163 +199,361 @@ export class YouTubePlayerBridge {
     }
   }
 
+  private clearApiTimer(): void {
+    if (this.apiTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.apiTimer);
+      this.apiTimer = null;
+    }
+  }
+
+  private clearReadyTimer(): void {
+    if (this.readyTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.readyTimer);
+      this.readyTimer = null;
+    }
+  }
+
+  private cleanupFailedOwnedScript(): void {
+    if (this.ownedScriptEl) {
+      try {
+        this.ownedScriptEl.onload = null;
+        this.ownedScriptEl.onerror = null;
+        this.ownedScriptEl.parentNode?.removeChild(this.ownedScriptEl);
+      } catch {
+        // ignore DOM removal error
+      }
+      this.ownedScriptEl = null;
+    }
+  }
+
+  private destroyCurrentPlayer(): void {
+    this.clearReadyTimer();
+    this.stopPolling();
+    const oldPlayer = this.player;
+    this.player = null;
+    this.ready = false;
+    this.initPromise = null;
+    this.initGen += 1;
+
+    if (this.readyResolver) {
+      const pending = this.readyResolver;
+      this.readyResolver = null;
+      pending.reject(new Error('YouTube player disposed before becoming ready.'));
+    }
+
+    if (oldPlayer) {
+      try {
+        oldPlayer.destroy();
+      } catch {
+        // ignore destroy error
+      }
+    }
+  }
+
   private loadApi(): Promise<YTNamespace> {
+    if (!this.isEmbedPermitted()) {
+      return Promise.reject(new Error(YOUTUBE_EMBED_DISABLED_MESSAGE));
+    }
+    if (this.loadApiImpl) {
+      return this.loadApiImpl();
+    }
+    if (typeof window === 'undefined') {
+      return Promise.reject(new Error('Browser window is unavailable.'));
+    }
     if (window.YT?.Player) {
       return Promise.resolve(window.YT);
     }
     if (this.apiPromise) return this.apiPromise;
 
     this.apiPromise = new Promise<YTNamespace>((resolve, reject) => {
-      const prevReady = window.onYouTubeIframeAPIReady;
-      window.onYouTubeIframeAPIReady = () => {
-        prevReady?.();
-        if (window.YT?.Player) resolve(window.YT);
+      let settled = false;
+      const finishResolve = (yt: YTNamespace) => {
+        if (settled) return;
+        settled = true;
+        this.clearApiTimer();
+        resolve(yt);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        this.clearApiTimer();
+        this.apiPromise = null;
+        this.cleanupFailedOwnedScript();
+        reject(err);
       };
 
+      const prevReady = window.onYouTubeIframeAPIReady;
+      const wrappedReady = () => {
+        // Preserve any external/shared callback registered before Soniq
+        try {
+          prevReady?.();
+        } catch {
+          // ignore external callback error
+        }
+        if (window.YT?.Player) {
+          finishResolve(window.YT);
+        } else {
+          finishReject(new Error('YouTube IFrame API namespace is incomplete.'));
+        }
+      };
+      window.onYouTubeIframeAPIReady = wrappedReady;
+
       const existingScript = document.querySelector<HTMLScriptElement>(
-        'script[src="https://www.youtube.com/iframe_api"]'
+        `script[src="${YT_SCRIPT_SRC}"]`
       );
       if (!existingScript) {
         const script = document.createElement('script');
-        script.src = 'https://www.youtube.com/iframe_api';
+        script.src = YT_SCRIPT_SRC;
         script.async = true;
         script.onerror = () => {
-          this.apiPromise = null;
-          reject(new Error('Failed to load YouTube IFrame Player API.'));
+          finishReject(new Error('Failed to load YouTube IFrame Player API.'));
         };
+        this.ownedScriptEl = script;
         document.head.appendChild(script);
       }
 
-      window.setTimeout(() => {
+      this.apiTimer = window.setTimeout(() => {
         if (window.YT?.Player) {
-          resolve(window.YT);
-        } else if (!window.YT) {
-          this.apiPromise = null;
-          reject(new Error('YouTube IFrame API load timed out.'));
+          finishResolve(window.YT);
+        } else if (window.YT && !window.YT.Player) {
+          finishReject(new Error('YouTube IFrame API loaded partially without Player constructor.'));
+        } else {
+          finishReject(new Error('YouTube IFrame API load timed out.'));
         }
-      }, 10_000);
+      }, this.scriptTimeoutMs);
     });
 
     return this.apiPromise;
   }
 
-  private async ensurePlayer(initialVideoId: string): Promise<void> {
-    if (this.player && this.ready) return;
+  private applyIntent(intent: PendingIntent): void {
+    if (!this.player || !this.ready) return;
+    if (intent.sessionId !== this.sessionId) return;
+    if (this.currentVideoId !== intent.videoId) return;
 
-    const YT = await this.loadApi();
-    if (!this.containerEl) {
-      throw new Error('YouTube player container is not mounted.');
+    try {
+      this.player.setVolume(Math.round(this.volume * 100));
+      if (intent.autoplay) {
+        this.player.loadVideoById({
+          videoId: intent.videoId,
+          startSeconds: intent.startSec,
+        });
+        this.startPolling();
+      } else {
+        this.player.cueVideoById({
+          videoId: intent.videoId,
+          startSeconds: intent.startSec,
+        });
+        this.stopPolling();
+      }
+    } catch (err) {
+      this.emitState({
+        state: 'error',
+        trackId: intent.track.id,
+        errorMessage:
+          err instanceof Error
+            ? err.message
+            : 'Unable to apply YouTube playback command.',
+      });
+    }
+  }
+
+  private ensurePlayer(): Promise<void> {
+    if (!this.isEmbedPermitted()) {
+      return Promise.reject(new Error(YOUTUBE_EMBED_DISABLED_MESSAGE));
+    }
+    if (this.player && this.ready) {
+      return Promise.resolve();
+    }
+    if (this.initPromise) {
+      return this.initPromise;
     }
 
-    if (this.player) return;
+    const myInitGen = ++this.initGen;
+    const promise = (async () => {
+      const YT = await this.loadApi();
+      if (!YT || typeof YT.Player !== 'function') {
+        throw new Error('YouTube IFrame API namespace is missing Player constructor.');
+      }
+      if (!this.containerEl) {
+        throw new Error('YouTube player container is not mounted.');
+      }
 
-    await new Promise<void>((resolve) => {
-      const mountTarget = document.createElement('div');
-      mountTarget.style.width = '100%';
-      mountTarget.style.height = '100%';
-      this.containerEl!.innerHTML = '';
-      this.containerEl!.appendChild(mountTarget);
+      // Guard against stale init if stop()/dispose() happened during loadApi()
+      if (this.initGen !== myInitGen) {
+        return;
+      }
 
-      this.player = new YT.Player(mountTarget, {
-        width: '100%',
-        height: '100%',
-        videoId: initialVideoId,
-        playerVars: {
-          autoplay: this.pendingAutoplay ? 1 : 0,
-          controls: 1,
-          rel: 0,
-          modestbranding: 1,
-          playsinline: 1,
-          enablejsapi: 1,
-          origin: window.location.origin,
-        },
-        events: {
-          onReady: (e) => {
-            this.ready = true;
-            e.target.setVolume(Math.round(this.volume * 100));
-            if (this.pendingStartSec > 0.2) {
-              e.target.seekTo(this.pendingStartSec, true);
-            }
-            if (this.pendingAutoplay) {
-              e.target.playVideo();
-            } else {
-              e.target.pauseVideo();
-            }
-            this.startPolling();
-            resolve();
-          },
-          onStateChange: (e) => {
-            if (!this.currentTrack) return;
-            const PS = window.YT?.PlayerState;
-            const cur = this.safeGetCurrentTime();
-            const dur = this.safeGetDuration();
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let createdInstance: YTPlayerInstance | null = null;
 
-            if (PS && e.data === PS.PLAYING) {
-              this.emitState({
-                state: 'playing',
-                trackId: this.currentTrack.id,
-                currentTimeSec: cur,
-                durationSec: dur,
-                errorMessage: null,
-              });
-            } else if (PS && e.data === PS.PAUSED) {
-              this.emitState({
-                state: 'paused',
-                trackId: this.currentTrack.id,
-                currentTimeSec: cur,
-                durationSec: dur,
-              });
-            } else if (PS && e.data === PS.BUFFERING) {
-              this.emitState({
-                state: 'buffering',
-                trackId: this.currentTrack.id,
-                currentTimeSec: cur,
-                durationSec: dur,
-              });
-            } else if (PS && e.data === PS.CUED) {
-              this.emitState({
-                state: 'paused',
-                trackId: this.currentTrack.id,
-                currentTimeSec: cur,
-                durationSec: dur,
-              });
-            } else if (PS && e.data === PS.ENDED) {
-              this.emitState({
-                state: 'ended',
-                trackId: this.currentTrack.id,
-                currentTimeSec: dur,
-                durationSec: dur,
-              });
-              this.onEndedCallback?.();
-            }
-          },
-          onError: (e) => {
-            let msg = 'YouTube playback error.';
-            if (e.data === 101 || e.data === 150) {
-              msg =
-                'This upload restricts embedded playback (YouTube Error ' +
-                e.data +
-                '). Use "Open on YT Music" or pick another catalog version.';
-            } else if (e.data === 100) {
-              msg = 'This track is unavailable or removed on YouTube.';
-            } else if (e.data === 2) {
-              msg = 'Invalid YouTube track ID.';
-            }
-            this.emitState({
-              state: 'error',
-              trackId: this.currentTrack?.id ?? null,
-              errorMessage: msg,
-            });
-          },
-        },
+        const settleResolve = () => {
+          if (settled) return;
+          settled = true;
+          this.clearReadyTimer();
+          this.readyResolver = null;
+          resolve();
+        };
+        const settleReject = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          this.clearReadyTimer();
+          this.readyResolver = null;
+          if (this.player === createdInstance || this.player === null) {
+            this.destroyCurrentPlayer();
+          }
+          reject(err);
+        };
+
+        this.readyResolver = { resolve: settleResolve, reject: settleReject };
+
+        const mountTarget = document.createElement('div');
+        mountTarget.style.width = '100%';
+        mountTarget.style.height = '100%';
+        this.containerEl!.innerHTML = '';
+        this.containerEl!.appendChild(mountTarget);
+
+        this.readyTimer = window.setTimeout(() => {
+          settleReject(new Error('YouTube player readiness timed out.'));
+        }, this.readyTimeoutMs);
+
+        try {
+          // F07: Neutral initial state — never bind track A as an autoplaying videoId
+          createdInstance = new YT.Player(mountTarget, {
+            width: '100%',
+            height: '100%',
+            playerVars: {
+              autoplay: 0,
+              controls: 1,
+              rel: 0,
+              modestbranding: 1,
+              playsinline: 1,
+              enablejsapi: 1,
+              origin: window.location.origin,
+            },
+            events: {
+              onReady: (e) => {
+                // Guard by player instance identity
+                if (this.player !== createdInstance && e.target !== this.player) {
+                  try {
+                    e.target.destroy();
+                  } catch {
+                    // ignore
+                  }
+                  return;
+                }
+                this.ready = true;
+                settleResolve();
+                // Apply strictly the newest active intent if still eligible
+                const latest = this.pendingIntent;
+                if (latest && latest.sessionId === this.sessionId && this.currentTrack) {
+                  this.pendingIntent = null;
+                  this.applyIntent(latest);
+                }
+              },
+              onStateChange: (e) => {
+                // Guard by player instance identity & active media identity
+                if (this.player !== createdInstance) return;
+                if (!this.currentTrack || !this.currentVideoId) return;
+                const PS = window.YT?.PlayerState;
+                const cur = this.safeGetCurrentTime();
+                const dur = this.safeGetDuration();
+
+                if (PS && e.data === PS.PLAYING) {
+                  this.startPolling();
+                  this.emitState({
+                    state: 'playing',
+                    trackId: this.currentTrack.id,
+                    currentTimeSec: cur,
+                    durationSec: dur,
+                    errorMessage: null,
+                  });
+                } else if (PS && e.data === PS.PAUSED) {
+                  this.stopPolling();
+                  this.emitState({
+                    state: 'paused',
+                    trackId: this.currentTrack.id,
+                    currentTimeSec: cur,
+                    durationSec: dur,
+                  });
+                } else if (PS && e.data === PS.BUFFERING) {
+                  this.emitState({
+                    state: 'buffering',
+                    trackId: this.currentTrack.id,
+                    currentTimeSec: cur,
+                    durationSec: dur,
+                  });
+                } else if (PS && e.data === PS.CUED) {
+                  this.stopPolling();
+                  this.emitState({
+                    state: 'paused',
+                    trackId: this.currentTrack.id,
+                    currentTimeSec: cur,
+                    durationSec: dur,
+                  });
+                } else if (PS && e.data === PS.ENDED) {
+                  this.stopPolling();
+                  if (this.endedForSessionId === this.sessionId) return;
+                  this.endedForSessionId = this.sessionId;
+                  this.emitState({
+                    state: 'ended',
+                    trackId: this.currentTrack.id,
+                    currentTimeSec: dur,
+                    durationSec: dur,
+                  });
+                  this.onEndedCallback?.();
+                }
+              },
+              onError: (e) => {
+                if (this.player !== createdInstance) return;
+                if (!this.currentTrack || !this.currentVideoId) return;
+                this.stopPolling();
+                let msg = 'YouTube playback error.';
+                if (e.data === 101 || e.data === 150) {
+                  msg =
+                    'This upload restricts embedded playback (YouTube Error ' +
+                    e.data +
+                    '). Use "Open on YT Music" or pick another catalog version.';
+                } else if (e.data === 100) {
+                  msg = 'This track is unavailable or removed on YouTube.';
+                } else if (e.data === 2) {
+                  msg = 'Invalid YouTube track ID.';
+                }
+                this.emitState({
+                  state: 'error',
+                  trackId: this.currentTrack.id,
+                  errorMessage: msg,
+                });
+              },
+            },
+          });
+          this.player = createdInstance;
+        } catch (err) {
+          settleReject(
+            err instanceof Error
+              ? err
+              : new Error('YouTube player constructor failed.')
+          );
+        }
       });
+    })();
+
+    this.initPromise = promise;
+    promise.catch(() => {
+      if (this.initPromise === promise) {
+        this.initPromise = null;
+      }
     });
+    return promise;
   }
 
   private safeGetCurrentTime(): number {
     try {
       const t = this.player?.getCurrentTime();
-      return typeof t === 'number' && Number.isFinite(t) ? t : this.snapshot.currentTimeSec;
+      return typeof t === 'number' && Number.isFinite(t) && t >= 0
+        ? t
+        : this.snapshot.currentTimeSec;
     } catch {
       return this.snapshot.currentTimeSec;
     }
@@ -314,6 +578,23 @@ export class YouTubePlayerBridge {
     startSec = 0,
     autoplay = true
   ): Promise<void> {
+    if (!this.isEmbedPermitted()) {
+      this.sessionId += 1;
+      this.pendingIntent = null;
+      this.currentTrack = null;
+      this.currentVideoId = null;
+      this.emitState({
+        state: 'error',
+        trackId: track.id,
+        currentTimeSec: 0,
+        durationSec: track.durationSec,
+        bufferedPct: 0,
+        isSeekable: false,
+        errorMessage: YOUTUBE_EMBED_DISABLED_MESSAGE,
+      });
+      return;
+    }
+
     const videoId = track.videoId ?? track.providerTrackId;
     if (!videoId) {
       this.emitState({
@@ -325,15 +606,23 @@ export class YouTubePlayerBridge {
     }
 
     const reqSession = ++this.sessionId;
+    const safeStart = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
+    const intent: PendingIntent = {
+      sessionId: reqSession,
+      track,
+      videoId,
+      startSec: safeStart,
+      autoplay,
+    };
+
     this.currentTrack = track;
     this.currentVideoId = videoId;
-    this.pendingStartSec = Math.max(0, startSec);
-    this.pendingAutoplay = autoplay;
+    this.pendingIntent = intent;
 
     this.emitState({
       state: 'loading-metadata',
       trackId: track.id,
-      currentTimeSec: this.pendingStartSec,
+      currentTimeSec: safeStart,
       durationSec: track.durationSec,
       bufferedPct: 0,
       isSeekable: true,
@@ -341,26 +630,17 @@ export class YouTubePlayerBridge {
     });
 
     try {
-      const hadPlayer = Boolean(this.player && this.ready);
-      await this.ensurePlayer(videoId);
+      const wasReady = Boolean(this.player && this.ready);
+      await this.ensurePlayer();
       if (reqSession !== this.sessionId || !this.player) return;
 
-      if (hadPlayer) {
-        if (autoplay) {
-          this.player.loadVideoById({
-            videoId,
-            startSeconds: this.pendingStartSec,
-          });
-        } else {
-          this.player.cueVideoById({
-            videoId,
-            startSeconds: this.pendingStartSec,
-          });
-        }
+      if (wasReady && this.pendingIntent?.sessionId === reqSession) {
+        this.pendingIntent = null;
+        this.applyIntent(intent);
       }
-      this.startPolling();
     } catch (err) {
       if (reqSession !== this.sessionId) return;
+      this.pendingIntent = null;
       this.emitState({
         state: 'error',
         trackId: track.id,
@@ -373,6 +653,11 @@ export class YouTubePlayerBridge {
   }
 
   pause(): void {
+    this.sessionId += 1;
+    if (this.pendingIntent) {
+      this.pendingIntent = null;
+    }
+    this.stopPolling();
     if (!this.player || !this.ready || !this.currentTrack) return;
     const exactTime = this.safeGetCurrentTime();
     try {
@@ -388,10 +673,20 @@ export class YouTubePlayerBridge {
   }
 
   resume(expectedTrackId?: string): boolean {
+    if (!this.isEmbedPermitted()) {
+      this.emitState({
+        state: 'error',
+        trackId: expectedTrackId ?? this.currentTrack?.id ?? null,
+        isSeekable: false,
+        errorMessage: YOUTUBE_EMBED_DISABLED_MESSAGE,
+      });
+      return false;
+    }
     if (!this.player || !this.ready || !this.currentTrack) return false;
     if (expectedTrackId && this.currentTrack.id !== expectedTrackId) return false;
     try {
       this.player.playVideo();
+      this.startPolling();
       return true;
     } catch {
       return false;
@@ -399,10 +694,21 @@ export class YouTubePlayerBridge {
   }
 
   replayCurrentTrack(): boolean {
+    if (!this.isEmbedPermitted()) {
+      this.emitState({
+        state: 'error',
+        trackId: this.currentTrack?.id ?? null,
+        isSeekable: false,
+        errorMessage: YOUTUBE_EMBED_DISABLED_MESSAGE,
+      });
+      return false;
+    }
     if (!this.player || !this.ready || !this.currentTrack) return false;
     try {
+      this.endedForSessionId = -1;
       this.player.seekTo(0, true);
       this.player.playVideo();
+      this.startPolling();
       return true;
     } catch {
       return false;
@@ -410,6 +716,7 @@ export class YouTubePlayerBridge {
   }
 
   seek(seconds: number): void {
+    if (!this.isEmbedPermitted()) return;
     if (!this.player || !this.ready || !this.currentTrack) return;
     const dur = Math.max(this.safeGetDuration(), 1);
     const target = Math.max(0, Math.min(seconds, dur));
@@ -436,7 +743,8 @@ export class YouTubePlayerBridge {
 
   stop(): void {
     this.sessionId += 1;
-    this.pendingAutoplay = false;
+    this.pendingIntent = null;
+    this.stopPolling();
     if (this.player && this.ready) {
       try {
         this.player.pauseVideo();
@@ -444,9 +752,9 @@ export class YouTubePlayerBridge {
         // ignore
       }
     }
-    this.stopPolling();
     this.currentTrack = null;
     this.currentVideoId = null;
+    this.endedForSessionId = -1;
     this.emitState({
       state: 'idle',
       trackId: null,
@@ -457,8 +765,20 @@ export class YouTubePlayerBridge {
     });
   }
 
-  getPlaybackTimeSec(): number | null {
+  dispose(): void {
+    this.sessionId += 1;
+    this.pendingIntent = null;
+    this.currentTrack = null;
+    this.currentVideoId = null;
+    this.endedForSessionId = -1;
+    this.clearApiTimer();
+    this.cleanupFailedOwnedScript();
+    this.destroyCurrentPlayer();
+  }
+
+  getPlaybackTimeSec(expectedTrackId?: string): number | null {
     if (!this.currentTrack || !this.player || !this.ready) return null;
+    if (expectedTrackId && this.currentTrack.id !== expectedTrackId) return null;
     return this.safeGetCurrentTime();
   }
 

@@ -44,12 +44,12 @@ SONIQ pairs an interactive WebGL showcase—featuring an audio-reactive liquid-g
 ## Getting Started
 
 ### Prerequisites
-- Node.js 18+ and `npm`
+- Node.js `>=22.13.0` (verified on `24.20.0`, pinned in `.nvmrc`) and `npm` (verified on `11.19.0`)
 
 ### Installation & Local Development
 
 ```bash
-npm install
+npm ci --no-audit --no-fund
 npm run dev
 ```
 
@@ -57,6 +57,7 @@ npm run dev
 
 ```bash
 npm run typecheck
+npm test
 npm run build
 npm run preview
 ```
@@ -64,8 +65,12 @@ npm run preview
 | Script | Command | Purpose |
 | :--- | :--- | :--- |
 | `dev` | `vite` | Start local development server with HMR |
-| `typecheck` | `tsc --noEmit` | Run strict TypeScript checks across `src/` |
-| `build` | `tsc -b && vite build` | Type-check and generate chunked production bundle in `dist/` |
+| `typecheck` | `npm run typecheck:web && npm run typecheck:server` | Run strict TypeScript checks across `src/`, `vite.config.ts`, `server/`, and `api/music/` |
+| `typecheck:web` | `tsc --project tsconfig.json --noEmit` | Strict frontend TypeScript check |
+| `typecheck:server` | `tsc --project tsconfig.node.json --noEmit` | Strict Vite/server/Vercel API handler TypeScript check |
+| `test` | `vitest run` | Run deterministic non-interactive automated test suite |
+| `test:watch` | `vitest` | Run Vitest in watch mode during development |
+| `build` | `npm run typecheck && vite build` | Type-check and generate chunked production bundle in `dist/` (without emitting `tsconfig.tsbuildinfo`) |
 | `preview` | `vite preview` | Preview the production build locally |
 
 ---

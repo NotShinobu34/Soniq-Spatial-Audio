@@ -109,21 +109,27 @@ export function SoniqVinylCore({
   const lookAtTarget = useMemo(() => new THREE.Vector3(0, 0, 0), []);
   const desiredGroupPos = useMemo(() => new THREE.Vector3(), []);
   const desiredCamPos = useMemo(() => new THREE.Vector3(), []);
+  const grooveNormalScale = useMemo(() => new THREE.Vector2(0.32, 0.32), []);
 
   const { size, camera } = useThree();
   const isCompact = size.width < 1024;
   const isLight = theme === 'light';
   const themeMixTarget = isLight ? 1 : 0;
 
-  // Track pointer globally so canvas stays pointer-events-none
+  // Track pointer globally so canvas stays pointer-events-none (skip when reducedMotion)
   useEffect(() => {
+    if (reducedMotion) {
+      pointerRef.current.x = 0;
+      pointerRef.current.y = 0;
+      return;
+    }
     const onPointerMove = (e: PointerEvent) => {
       pointerRef.current.x = (e.clientX / window.innerWidth) * 2 - 1;
       pointerRef.current.y = -(e.clientY / window.innerHeight) * 2 + 1;
     };
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     return () => window.removeEventListener('pointermove', onPointerMove);
-  }, []);
+  }, [reducedMotion]);
 
   // Procedural beveled vinyl disc geometry (annulus with inner spindle cutout)
   const vinylGeometry = useMemo(() => {
@@ -427,7 +433,7 @@ export function SoniqVinylCore({
             clearcoat={1}
             clearcoatRoughness={0.08}
             normalMap={grooveNormalMap}
-            normalScale={new THREE.Vector2(0.32, 0.32)}
+            normalScale={grooveNormalScale}
             attenuationColor={isLight ? '#a7f3d0' : '#065f46'}
             attenuationDistance={2.2}
             color={isLight ? '#e8eef5' : '#cbd5e1'}

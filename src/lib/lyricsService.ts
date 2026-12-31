@@ -1,8 +1,14 @@
-import type { LyricLine, LyricsSource, LyricsStatus } from '../types/soniq';
+import type { LyricLine, LyricsSource, LyricsStatus, Track } from '../types/soniq';
+import {
+  classifyTrackProvenance,
+  type TrackProvenance,
+} from './trackPrivacy';
 
 const LRCLIB_API_BASE = 'https://lrclib.net/api';
 const CLASHGRAM_LYRICS_API = 'https://clashgram.org/v1/lyrics';
+const POSITIVE_CACHE_TTL_MS = 30 * 60 * 1000;
 const NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_LYRICS_CACHE_ENTRIES = 120;
 
 interface LrcLibRecord {
   id?: number;
@@ -44,9 +50,52 @@ interface CachedEntry {
 }
 
 const lyricsCache = new Map<string, CachedEntry>();
+const inFlightLookups = new Map<string, Promise<LyricsLookupResult>>();
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+function pruneLyricsCache(): void {
+  const now = Date.now();
+  for (const [k, entry] of lyricsCache.entries()) {
+    const ttl =
+      entry.result.status === 'empty'
+        ? NEGATIVE_CACHE_TTL_MS
+        : POSITIVE_CACHE_TTL_MS;
+    if (now - entry.cachedAt >= ttl) {
+      lyricsCache.delete(k);
+    }
+  }
+  while (lyricsCache.size > MAX_LYRICS_CACHE_ENTRIES) {
+    const oldestKey = lyricsCache.keys().next().value;
+    if (!oldestKey) break;
+    lyricsCache.delete(oldestKey);
+  }
+}
 
 export function clearLyricsCacheForTrack(cacheKey: string): void {
   lyricsCache.delete(cacheKey);
+}
+
+export function clearAllLyricsCache(): void {
+  lyricsCache.clear();
+  inFlightLookups.clear();
+}
+
+export function getLyricsCacheStats(): {
+  cacheSize: number;
+  inFlightSize: number;
+  maxEntries: number;
+} {
+  return {
+    cacheSize: lyricsCache.size,
+    inFlightSize: inFlightLookups.size,
+    maxEntries: MAX_LYRICS_CACHE_ENTRIES,
+  };
 }
 
 /**
@@ -290,6 +339,11 @@ export interface LyricsLookupParams {
   artist: string;
   album?: string;
   durationSec?: number;
+  provider?: Track['provider'];
+  source?: Track['source'];
+  audioUrl?: string;
+  isDemo?: boolean;
+  provenance?: TrackProvenance;
   bypassCache?: boolean;
   signal?: AbortSignal;
 }
@@ -314,9 +368,29 @@ export async function fetchSyncedLyrics({
   artist,
   album = '',
   durationSec = 0,
+  provider,
+  source,
+  audioUrl,
+  isDemo,
+  provenance,
   bypassCache = false,
   signal,
 }: LyricsLookupParams): Promise<LyricsLookupResult> {
+  const effectiveProvenance =
+    provenance === 'local' || provenance === 'unclassified'
+      ? provenance
+      : classifyTrackProvenance({ id: trackId, provider, source, audioUrl, isDemo });
+
+  // F04 Privacy Guard: never leak local or unclassified track metadata remotely
+  // (checked before cache lookup, URL construction, or fetch calls).
+  if (effectiveProvenance !== 'remote-eligible') {
+    return {
+      lines: [],
+      source: 'none',
+      status: 'empty',
+    };
+  }
+
   const cleanTitle = sanitizeTrackTitle(title) || title.trim();
   const artistTokens = extractArtistTokens(artist);
   const primaryArtist = artistTokens[0] || artist.trim();
@@ -328,11 +402,26 @@ export async function fetchSyncedLyrics({
   if (!bypassCache) {
     const entry = lyricsCache.get(cacheKey);
     if (entry) {
-      const isNegative = entry.result.status === 'empty';
-      if (!isNegative || Date.now() - entry.cachedAt < NEGATIVE_CACHE_TTL_MS) {
+      const ttl =
+        entry.result.status === 'empty'
+          ? NEGATIVE_CACHE_TTL_MS
+          : POSITIVE_CACHE_TTL_MS;
+      if (Date.now() - entry.cachedAt < ttl) {
+        // Refresh LRU ordering
+        lyricsCache.delete(cacheKey);
+        lyricsCache.set(cacheKey, entry);
         return entry.result;
       }
       lyricsCache.delete(cacheKey);
+    }
+
+    // F21: Deduplicate concurrent identical lookups when no caller-specific abort signal
+    // risks cancelling a sibling subscriber.
+    if (!signal) {
+      const existing = inFlightLookups.get(cacheKey);
+      if (existing) {
+        return existing;
+      }
     }
   }
 
@@ -342,12 +431,15 @@ export async function fetchSyncedLyrics({
 
   const commitCache = (res: LyricsLookupResult): LyricsLookupResult => {
     if (res.status !== 'error') {
+      lyricsCache.delete(cacheKey);
       lyricsCache.set(cacheKey, { result: res, cachedAt: Date.now() });
+      pruneLyricsCache();
     }
     return res;
   };
 
-  try {
+  const runLookup = async (): Promise<LyricsLookupResult> => {
+    try {
     // Step 1: LRCLIB Exact Match (`duration` in whole seconds per lrclib.net/docs)
     const exactParams = new URLSearchParams({
       track_name: cleanTitle,
@@ -500,13 +592,13 @@ export async function fetchSyncedLyrics({
           }
         }
       } catch (clashErr) {
-        if (clashErr instanceof DOMException && clashErr.name === 'AbortError') {
+        if (isAbortError(clashErr)) {
           throw clashErr;
         }
       }
     }
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
+    if (isAbortError(err)) {
       throw err;
     }
     hadProviderFailure = true;
@@ -538,4 +630,20 @@ export async function fetchSyncedLyrics({
     source: 'none',
     status: 'empty',
   });
+  };
+
+  const promise = runLookup();
+  if (!bypassCache && !signal) {
+    inFlightLookups.set(cacheKey, promise);
+    void promise
+      .finally(() => {
+        if (inFlightLookups.get(cacheKey) === promise) {
+          inFlightLookups.delete(cacheKey);
+        }
+      })
+      .catch(() => {
+        // Prevent unhandled rejection from the cleanup branch; caller receives original promise
+      });
+  }
+  return promise;
 }

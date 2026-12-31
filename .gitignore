@@ -14,3 +14,7 @@ dist-ssr/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# TypeScript incremental cache & local Phase evidence
+*.tsbuildinfo
+.soniq-evidence/

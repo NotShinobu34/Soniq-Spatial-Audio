@@ -16,11 +16,13 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { normalizeSearchText } from '../../lib/musicService';
+import {
+  buildLocalSearchIndex,
+  searchLocalIndex,
+} from '../../lib/localSearch';
 import {
   browseCatalogEntity,
   fetchUnifiedSuggestions,
-  scoreMultiScriptTrack,
   unifiedCatalogSearch,
 } from '../../lib/searchProviders';
 import type {
@@ -321,15 +323,36 @@ export function SearchView({
     if (!q) return;
 
     const reqId = searchRequestIdRef.current;
+    const controller = new AbortController();
     setIsLoadingMore(true);
     try {
       const nextPage = await unifiedCatalogSearch(
         q,
         searchType,
         providerScope,
-        catalogResponse.nextCursor
+        catalogResponse.nextCursor,
+        controller.signal
       );
-      if (searchRequestIdRef.current !== reqId) return;
+      if (controller.signal.aborted || searchRequestIdRef.current !== reqId) return;
+
+      // F17: Keep existing page-1 results when continuation fails or expires
+      const pageFailed =
+        nextPage.providerStatus.ytmusic === 'error' &&
+        nextPage.songs.length === 0 &&
+        nextPage.videos.length === 0 &&
+        nextPage.artists.length === 0 &&
+        nextPage.albums.length === 0 &&
+        nextPage.playlists.length === 0;
+      if (pageFailed) {
+        setSearchError(
+          nextPage.providerStatus.ytmusicError ||
+            'Pagination cursor expired. Restart search to continue.'
+        );
+        setCatalogResponse((prev) =>
+          prev ? { ...prev, hasMore: false, nextCursor: null } : prev
+        );
+        return;
+      }
 
       const newTracks = [...nextPage.songs, ...nextPage.videos];
       if (newTracks.length > 0) {
@@ -406,32 +429,31 @@ export function SearchView({
     return ids;
   }, [likedTrackIds, playlists]);
 
-  const localLibraryMatches = useMemo(() => {
-    const q = normalizeSearchText(debouncedQuery);
-    const matches = tracks.filter((t) => {
+  const eligibleLibraryTracks = useMemo(() => {
+    return tracks.filter((t) => {
       if (t.isDemo || t.provider === 'demo') return false;
       const isPlayable =
         Boolean(t.audioUrl) || (t.provider === 'ytmusic' && Boolean(t.videoId));
       if (!isPlayable) return false;
-      const isInLibrary =
+      return (
         t.source === 'local' ||
         t.provider === 'local' ||
-        librarySavedIds.has(t.id);
-      if (!isInLibrary) return false;
-      if (!q) return true;
-      return (
-        normalizeSearchText(t.title).includes(q) ||
-        normalizeSearchText(t.artist).includes(q) ||
-        normalizeSearchText(t.album).includes(q) ||
-        normalizeSearchText(t.genre).includes(q)
+        librarySavedIds.has(t.id)
       );
     });
+  }, [librarySavedIds, tracks]);
 
-    if (!q) return matches;
-    return [...matches].sort(
-      (a, b) => scoreMultiScriptTrack(b, q) - scoreMultiScriptTrack(a, q)
+  const localSearchIndex = useMemo(
+    () => buildLocalSearchIndex(eligibleLibraryTracks),
+    [eligibleLibraryTracks]
+  );
+
+  const localLibraryMatches = useMemo(() => {
+    if (!debouncedQuery.trim()) return eligibleLibraryTracks;
+    return searchLocalIndex(localSearchIndex, debouncedQuery).map(
+      (r) => r.track
     );
-  }, [debouncedQuery, librarySavedIds, tracks]);
+  }, [debouncedQuery, eligibleLibraryTracks, localSearchIndex]);
 
   const remoteTracks = useMemo(() => {
     if (!catalogResponse || providerScope === 'library') return [];

@@ -16,7 +16,8 @@ import {
   VolumeX,
   Wrench,
 } from 'lucide-react';
-import { audioEngine, type EqSettings } from '../../lib/audioEngine';
+import { type EqSettings } from '../../lib/audioEngine';
+import { getActivePlaybackTimeSec } from '../../lib/playbackClock';
 import type { PlaybackState, RepeatMode, Track } from '../../types/soniq';
 import { EqDrawer } from './EqDrawer';
 import { TrackArtwork } from './TrackArtwork';
@@ -195,7 +196,7 @@ export function NowPlayingBar({
     const tick = () => {
       const sec = isPointerDraggingRef.current
         ? dragPreviewSecRef.current
-        : audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+        : getActivePlaybackTimeSec(activeTrack, playbackTimeRef.current);
       paintTimeline(sec);
       rafId = window.requestAnimationFrame(tick);
     };

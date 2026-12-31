@@ -45,15 +45,27 @@ export function hexToRgb(hex: string): [number, number, number] {
   return [16, 185, 129];
 }
 
+const LOCAL_ARTWORK_SCHEME_RE = /^(?:blob:|file:|filesystem:|data:)/i;
+
 /**
  * Samples the dominant vibrant colors from track artwork using an offscreen 16x16 canvas.
+ * F04: when `allowExternal` is false, non-local artwork URLs are never fetched.
  */
 export function extractDominantAccent(
   artworkUrl: string | undefined,
   fallbackPrimary: string,
-  fallbackSecondary: string
+  fallbackSecondary: string,
+  allowExternal = true
 ): Promise<DynamicAccent> {
   if (!artworkUrl || typeof window === 'undefined') {
+    return Promise.resolve({
+      primaryHex: fallbackPrimary,
+      secondaryHex: fallbackSecondary,
+    });
+  }
+
+  const trimmed = artworkUrl.trim();
+  if (!allowExternal && !LOCAL_ARTWORK_SCHEME_RE.test(trimmed)) {
     return Promise.resolve({
       primaryHex: fallbackPrimary,
       secondaryHex: fallbackSecondary,

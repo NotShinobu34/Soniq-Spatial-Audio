@@ -1,4 +1,15 @@
 import { Innertube, UniversalCache } from 'youtubei.js';
+import {
+  buildEntityCacheKey,
+  MAX_CONCURRENT_SERVER_REQUESTS,
+  normalizeLocaleCode,
+  validateCursor,
+  validateCursorBinding,
+  validateEntityId,
+  validateEntityKind,
+  validateSearchQuery,
+  validateSearchType,
+} from '../src/lib/searchContracts';
 
 export type ServerSearchType =
   | 'all'
@@ -149,11 +160,16 @@ interface CacheEntry<T> {
 }
 
 interface ContinuationEntry {
+  provider: 'ytmusic';
   feed: unknown;
   query: string;
   type: ServerSearchType;
+  region: string;
+  locale: string;
   expiresAt: number;
 }
+
+let activeServerRequests = 0;
 
 const ACCENT_PALETTES: Array<{ a: string; b: string; grad: string }> = [
   {
@@ -824,10 +840,68 @@ function collectSearchBuckets(
   return { songs, videos, artists, albums, playlists, topResult };
 }
 
+/**
+ * F02 Authorization Gate: Undocumented InnerTube catalog access remains
+ * disabled until explicit documented authorization is verified.
+ * No env var, query param, browser storage, or client flag can override this.
+ */
+export const YTMUSIC_CATALOG_AUTHORIZED = false as const;
+export const YTMUSIC_CATALOG_DISABLED_CODE = 'CATALOG_AUTHORIZATION_REQUIRED' as const;
+const YTMUSIC_CATALOG_DISABLED_MESSAGE =
+  'YouTube Music catalog access is disabled pending documented authorization.';
+
+function disabledSuggestionsPayload(): ServerSuggestionsPayload & { code: string } {
+  return {
+    query: '',
+    queries: [],
+    entities: [],
+    provider: 'ytmusic',
+    cached: false,
+    code: YTMUSIC_CATALOG_DISABLED_CODE,
+    error: YTMUSIC_CATALOG_DISABLED_MESSAGE,
+  };
+}
+
+function disabledSearchPayload(type: ServerSearchType = 'all'): ServerSearchPayload & { code: string } {
+  return {
+    query: '',
+    type,
+    songs: [],
+    videos: [],
+    artists: [],
+    albums: [],
+    playlists: [],
+    topResult: null,
+    hasMore: false,
+    nextCursor: null,
+    providerStatus: {
+      ytmusic: 'error',
+      ytmusicError: YTMUSIC_CATALOG_DISABLED_MESSAGE,
+    },
+    cached: false,
+    code: YTMUSIC_CATALOG_DISABLED_CODE,
+  };
+}
+
+function disabledEntityPayload(kind: 'artist' | 'album' | 'playlist'): ServerEntityDetailsPayload & { code: string } {
+  return {
+    kind,
+    id: '',
+    title: '',
+    subtitle: '',
+    tracks: [],
+    code: YTMUSIC_CATALOG_DISABLED_CODE,
+    error: YTMUSIC_CATALOG_DISABLED_MESSAGE,
+  };
+}
+
 export async function fetchYtMusicSuggestions(
   query: string,
   explicitGl?: string | null
 ): Promise<ServerSuggestionsPayload> {
+  if (!YTMUSIC_CATALOG_AUTHORIZED) {
+    return disabledSuggestionsPayload();
+  }
   const cleaned = query.normalize('NFKC').trim();
   if (!cleaned) {
     return { query: '', queries: [], entities: [], provider: 'ytmusic', cached: false };
@@ -949,13 +1023,24 @@ export async function searchYtMusicCatalog(
   cursor?: string | null,
   explicitGl?: string | null
 ): Promise<ServerSearchPayload> {
+  if (!YTMUSIC_CATALOG_AUTHORIZED) {
+    return disabledSearchPayload(type);
+  }
   const cleaned = query.normalize('NFKC').trim();
   const region = resolveRegion(cleaned, explicitGl);
+  const locale = normalizeLocaleCode('en');
 
   if (cursor) {
     pruneMap(continuationCache, 150);
     const contEntry = continuationCache.get(cursor);
-    if (!contEntry) {
+    const binding = validateCursorBinding(contEntry, {
+      provider: 'ytmusic',
+      query: cleaned,
+      type,
+      region,
+      locale,
+    });
+    if (!binding.ok || !contEntry) {
       return {
         query: cleaned,
         type,
@@ -967,7 +1052,12 @@ export async function searchYtMusicCatalog(
         topResult: null,
         hasMore: false,
         nextCursor: null,
-        providerStatus: { ytmusic: 'ok', ytmusicError: null },
+        providerStatus: {
+          ytmusic: 'error',
+          ytmusicError: !binding.ok
+            ? binding.error
+            : 'Pagination cursor expired. Restart search from page 1.',
+        },
         cached: false,
       };
     }
@@ -987,9 +1077,12 @@ export async function searchYtMusicCatalog(
     if (hasMore) {
       nextCursor = `ytc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
       continuationCache.set(nextCursor, {
+        provider: 'ytmusic',
         feed: nextFeed,
         query: contEntry.query,
         type: contEntry.type,
+        region: contEntry.region,
+        locale: contEntry.locale,
         expiresAt: Date.now() + 10 * 60_000,
       });
     }
@@ -1044,9 +1137,12 @@ export async function searchYtMusicCatalog(
     pruneMap(continuationCache, 150);
     nextCursor = `ytc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     continuationCache.set(nextCursor, {
+      provider: 'ytmusic',
       feed: searchFeed,
       query: cleaned,
       type,
+      region,
+      locale,
       expiresAt: Date.now() + 10 * 60_000,
     });
   }
@@ -1074,15 +1170,25 @@ export async function browseYtMusicEntity(
   browseId: string,
   explicitGl?: string | null
 ): Promise<ServerEntityDetailsPayload> {
+  if (!YTMUSIC_CATALOG_AUTHORIZED) {
+    return disabledEntityPayload(kind);
+  }
   const cleanId = browseId.trim();
-  const cacheKey = `${kind}:${cleanId}`;
+  const region = resolveRegion('', explicitGl ?? 'IN');
+  const locale = normalizeLocaleCode('en');
+  const cacheKey = buildEntityCacheKey({
+    provider: 'ytmusic',
+    kind,
+    id: cleanId,
+    region,
+    locale,
+  });
   pruneMap(entityCache, 120);
   const hit = entityCache.get(cacheKey);
   if (hit && hit.expiresAt > Date.now()) {
     return hit.value;
   }
 
-  const region = resolveRegion('', explicitGl ?? 'IN');
   const yt = await getInnertubeClient(region);
 
   let title = cleanId;
@@ -1200,9 +1306,19 @@ function classifyHttpError(err: unknown): { status: number; message: string; isT
 }
 
 export async function handleMusicSuggestionsRequest(url: URL): Promise<Response> {
-  const q = url.searchParams.get('q') ?? '';
+  if (!YTMUSIC_CATALOG_AUTHORIZED) {
+    return jsonResponse(disabledSuggestionsPayload(), 503);
+  }
+  const qCheck = validateSearchQuery(url.searchParams.get('q'), true);
+  if (!qCheck.ok) {
+    return jsonResponse(
+      { query: '', queries: [], entities: [], provider: 'ytmusic', cached: false, error: qCheck.error, code: qCheck.code },
+      qCheck.status
+    );
+  }
+  const q = qCheck.value;
   const gl = url.searchParams.get('gl');
-  if (!q.trim()) {
+  if (!q) {
     return jsonResponse({
       query: '',
       queries: [],
@@ -1211,6 +1327,13 @@ export async function handleMusicSuggestionsRequest(url: URL): Promise<Response>
       cached: false,
     });
   }
+  if (activeServerRequests >= MAX_CONCURRENT_SERVER_REQUESTS) {
+    return jsonResponse(
+      { query: '', queries: [], entities: [], provider: 'ytmusic', cached: false, error: 'Too many concurrent requests. Please retry shortly.' },
+      429
+    );
+  }
+  activeServerRequests += 1;
   try {
     const payload = await fetchYtMusicSuggestions(q, gl);
     return jsonResponse(payload);
@@ -1218,7 +1341,7 @@ export async function handleMusicSuggestionsRequest(url: URL): Promise<Response>
     const info = classifyHttpError(err);
     return jsonResponse(
       {
-        query: q,
+        query: '',
         queries: [],
         entities: [],
         provider: 'ytmusic',
@@ -1227,23 +1350,80 @@ export async function handleMusicSuggestionsRequest(url: URL): Promise<Response>
       },
       info.status
     );
+  } finally {
+    activeServerRequests = Math.max(0, activeServerRequests - 1);
   }
 }
 
 export async function handleMusicSearchRequest(url: URL): Promise<Response> {
-  const q = url.searchParams.get('q') ?? '';
-  const rawType = (url.searchParams.get('type') ?? 'all').toLowerCase();
-  const type: ServerSearchType =
-    rawType === 'song' ||
-    rawType === 'video' ||
-    rawType === 'album' ||
-    rawType === 'artist' ||
-    rawType === 'playlist'
-      ? rawType
-      : 'all';
-  const cursor = url.searchParams.get('cursor');
+  const type = validateSearchType(url.searchParams.get('type'));
+  if (!YTMUSIC_CATALOG_AUTHORIZED) {
+    return jsonResponse(disabledSearchPayload(type), 503);
+  }
+  const qCheck = validateSearchQuery(url.searchParams.get('q'), true);
+  if (!qCheck.ok) {
+    return jsonResponse(
+      {
+        query: '',
+        type,
+        songs: [],
+        videos: [],
+        artists: [],
+        albums: [],
+        playlists: [],
+        topResult: null,
+        hasMore: false,
+        nextCursor: null,
+        providerStatus: { ytmusic: 'error', ytmusicError: qCheck.error },
+        cached: false,
+      },
+      qCheck.status
+    );
+  }
+  const cursorCheck = validateCursor(url.searchParams.get('cursor'));
+  if (!cursorCheck.ok) {
+    return jsonResponse(
+      {
+        query: '',
+        type,
+        songs: [],
+        videos: [],
+        artists: [],
+        albums: [],
+        playlists: [],
+        topResult: null,
+        hasMore: false,
+        nextCursor: null,
+        providerStatus: { ytmusic: 'error', ytmusicError: cursorCheck.error },
+        cached: false,
+      },
+      cursorCheck.status
+    );
+  }
+  if (activeServerRequests >= MAX_CONCURRENT_SERVER_REQUESTS) {
+    return jsonResponse(
+      {
+        query: '',
+        type,
+        songs: [],
+        videos: [],
+        artists: [],
+        albums: [],
+        playlists: [],
+        topResult: null,
+        hasMore: false,
+        nextCursor: null,
+        providerStatus: { ytmusic: 'error', ytmusicError: 'Too many concurrent requests. Please retry shortly.' },
+        cached: false,
+      },
+      429
+    );
+  }
+  const q = qCheck.value;
+  const cursor = cursorCheck.value;
   const gl = url.searchParams.get('gl');
 
+  activeServerRequests += 1;
   try {
     const payload = await searchYtMusicCatalog(q, type, cursor, gl);
     return jsonResponse(payload);
@@ -1251,7 +1431,7 @@ export async function handleMusicSearchRequest(url: URL): Promise<Response> {
     const info = classifyHttpError(err);
     return jsonResponse(
       {
-        query: q,
+        query: '',
         type,
         songs: [],
         videos: [],
@@ -1269,32 +1449,48 @@ export async function handleMusicSearchRequest(url: URL): Promise<Response> {
       },
       info.status
     );
+  } finally {
+    activeServerRequests = Math.max(0, activeServerRequests - 1);
   }
 }
 
 export async function handleMusicEntityRequest(url: URL): Promise<Response> {
-  const rawKind = (url.searchParams.get('kind') ?? 'album').toLowerCase();
-  const kind: 'artist' | 'album' | 'playlist' =
-    rawKind === 'artist' || rawKind === 'playlist' ? rawKind : 'album';
-  const id = url.searchParams.get('id') ?? '';
-  const gl = url.searchParams.get('gl');
-
-  if (!id.trim()) {
+  const kindCheck = validateEntityKind(url.searchParams.get('kind') ?? 'album');
+  const fallbackKind = kindCheck.ok ? kindCheck.value : 'album';
+  if (!YTMUSIC_CATALOG_AUTHORIZED) {
+    return jsonResponse(disabledEntityPayload(fallbackKind), 503);
+  }
+  if (!kindCheck.ok) {
     return jsonResponse(
-      { kind, id: '', title: '', subtitle: '', tracks: [], error: 'Missing id' },
-      400
+      { kind: 'album', id: '', title: '', subtitle: '', tracks: [], error: kindCheck.error, code: kindCheck.code },
+      kindCheck.status
     );
   }
-
+  const kind = kindCheck.value;
+  const idCheck = validateEntityId(url.searchParams.get('id'));
+  if (!idCheck.ok) {
+    return jsonResponse(
+      { kind, id: '', title: '', subtitle: '', tracks: [], error: idCheck.error, code: idCheck.code },
+      idCheck.status
+    );
+  }
+  const gl = url.searchParams.get('gl');
+  if (activeServerRequests >= MAX_CONCURRENT_SERVER_REQUESTS) {
+    return jsonResponse(
+      { kind, id: '', title: '', subtitle: '', tracks: [], error: 'Too many concurrent requests. Please retry shortly.' },
+      429
+    );
+  }
+  activeServerRequests += 1;
   try {
-    const payload = await browseYtMusicEntity(kind, id, gl);
+    const payload = await browseYtMusicEntity(kind, idCheck.value, gl);
     return jsonResponse(payload);
   } catch (err) {
     const info = classifyHttpError(err);
     return jsonResponse(
       {
         kind,
-        id,
+        id: '',
         title: '',
         subtitle: '',
         tracks: [],
@@ -1302,5 +1498,7 @@ export async function handleMusicEntityRequest(url: URL): Promise<Response> {
       },
       info.status
     );
+  } finally {
+    activeServerRequests = Math.max(0, activeServerRequests - 1);
   }
 }

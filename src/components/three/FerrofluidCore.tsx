@@ -166,6 +166,7 @@ export function FerrofluidCore({
   useEffect(() => {
     return () => {
       geometry.dispose();
+      materialRef.current?.dispose();
     };
   }, [geometry]);
 

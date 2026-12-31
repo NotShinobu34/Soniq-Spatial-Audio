@@ -155,7 +155,7 @@ export type CatalogEntityItem = CatalogArtist | CatalogAlbum | CatalogPlaylist;
 export interface AutocompleteEntitySuggestion {
   id: string;
   kind: 'song' | 'video' | 'artist' | 'album' | 'playlist';
-  provider: 'ytmusic';
+  provider: 'ytmusic' | 'audius';
   title: string;
   subtitle: string;
   artworkUrl?: string;

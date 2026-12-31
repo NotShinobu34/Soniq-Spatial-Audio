@@ -1,4 +1,5 @@
 import type { PlaybackState, Track } from '../types/soniq';
+import { canCrossfadeTracks } from './audioCapabilities';
 
 export interface FrequencyBands {
   bass: number;
@@ -25,6 +26,24 @@ export interface PlaybackSnapshot {
   errorMessage: string | null;
 }
 
+export interface CrossfadeCallbacks {
+  onCommitted?: (track: Track) => void;
+  onFailed?: (track: Track, reason?: string) => void;
+}
+
+interface ActiveTransition {
+  id: number;
+  outgoingDeckId: 'A' | 'B';
+  incomingDeckId: 'A' | 'B';
+  outgoingSessionId: number;
+  incomingSessionId: number;
+  committed: boolean;
+  prepareTimer: number | null;
+}
+
+const ANALYSER_FFT_SIZE = 1024;
+const CROSSFADE_PREPARE_TIMEOUT_MS = 4000;
+
 export const DEFAULT_EQ_SETTINGS: EqSettings = {
   subBass60: 0,
   bass230: 0,
@@ -46,6 +65,7 @@ interface AudioDeck {
   resumeAfterSeek: boolean;
   userPaused: boolean;
   sessionId: number;
+  endedEmittedForSession: number;
   track: Track | null;
 }
 
@@ -63,6 +83,7 @@ function createEmptyDeck(id: 'A' | 'B'): AudioDeck {
     resumeAfterSeek: false,
     userPaused: false,
     sessionId: 0,
+    endedEmittedForSession: -1,
     track: null,
   };
 }
@@ -96,8 +117,8 @@ export class SpatialAudioEngine {
   private eqSettings: EqSettings = { ...DEFAULT_EQ_SETTINGS };
   private eqHeadroomScale = 1.0;
 
-  private readonly dataArray: Uint8Array<ArrayBuffer> = new Uint8Array(
-    new ArrayBuffer(128)
+  private dataArray: Uint8Array<ArrayBuffer> = new Uint8Array(
+    new ArrayBuffer(ANALYSER_FFT_SIZE / 2)
   );
   private readonly bands: FrequencyBands = {
     bass: 0,
@@ -106,11 +127,16 @@ export class SpatialAudioEngine {
     energy: 0,
   };
 
-  private bassEndBin = 1;
-  private midStartBin = 1;
-  private midEndBin = 10;
-  private trebleStartBin = 11;
-  private trebleEndBin = 64;
+  // F23: Disjoint half-open [start, end) bin ranges (DC bin 0 & Nyquist excluded)
+  private bassStartBin = 1;
+  private bassEndBin = 4;
+  private midStartBin = 4;
+  private midEndBin = 43;
+  private trebleStartBin = 43;
+  private trebleEndBin = 277;
+
+  private transitionSeq = 0;
+  private activeTransition: ActiveTransition | null = null;
 
   private panRaf: number | null = null;
   private playbackState: PlaybackState = 'idle';
@@ -243,10 +269,13 @@ export class SpatialAudioEngine {
       masterGain.gain.value = this.computeTargetMasterGain();
 
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
+      analyser.fftSize = ANALYSER_FFT_SIZE;
       analyser.smoothingTimeConstant = 0.82;
       analyser.channelCount = 2;
       analyser.channelCountMode = 'explicit';
+      if (this.dataArray.length !== analyser.frequencyBinCount) {
+        this.dataArray = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      }
 
       const panner = ctx.createStereoPanner();
       panner.pan.value = 0;
@@ -348,27 +377,47 @@ export class SpatialAudioEngine {
     fftSize: number,
     binCount: number
   ): void {
+    // F23: Strict disjoint half-open [start, end) ranges excluding DC (0) and Nyquist (binCount - 1)
     const binHz = sampleRate / fftSize;
-    this.bassEndBin = Math.min(
-      binCount - 1,
-      Math.max(1, Math.floor(140 / binHz) + 1)
+    const nyquistSafeEnd = Math.max(1, binCount - 1);
+    const bassStart = 1;
+    const bassEnd = Math.min(
+      nyquistSafeEnd,
+      Math.max(bassStart + 1, Math.round(180 / binHz))
     );
-    this.midStartBin = Math.min(
-      binCount - 1,
-      Math.max(1, Math.floor(140 / binHz))
+    const midStart = bassEnd;
+    const midEnd = Math.min(
+      nyquistSafeEnd,
+      Math.max(midStart + 1, Math.round(2000 / binHz))
     );
-    this.midEndBin = Math.min(
-      binCount - 1,
-      Math.max(this.midStartBin, Math.floor(2000 / binHz))
+    const trebleStart = midEnd;
+    const trebleEnd = Math.min(
+      nyquistSafeEnd,
+      Math.max(trebleStart + 1, Math.floor(13000 / binHz))
     );
-    this.trebleStartBin = Math.min(
-      binCount - 1,
-      Math.max(this.midEndBin + 1, Math.ceil(2000 / binHz))
-    );
-    this.trebleEndBin = Math.min(
-      binCount - 1,
-      Math.max(this.trebleStartBin, Math.floor(13000 / binHz))
-    );
+
+    this.bassStartBin = bassStart;
+    this.bassEndBin = bassEnd;
+    this.midStartBin = midStart;
+    this.midEndBin = midEnd;
+    this.trebleStartBin = trebleStart;
+    this.trebleEndBin = trebleEnd;
+  }
+
+  public getBandBinRanges(): {
+    fftSize: number;
+    binCount: number;
+    bass: [number, number];
+    mid: [number, number];
+    treble: [number, number];
+  } {
+    return {
+      fftSize: this.analyser?.fftSize ?? ANALYSER_FFT_SIZE,
+      binCount: this.dataArray.length,
+      bass: [this.bassStartBin, this.bassEndBin],
+      mid: [this.midStartBin, this.midEndBin],
+      treble: [this.trebleStartBin, this.trebleEndBin],
+    };
   }
 
   private ensureDeckAudioElement(
@@ -506,6 +555,9 @@ export class SpatialAudioEngine {
 
       audio.addEventListener('ended', () => {
         if (!isActive()) return;
+        // F08: Advance queue at most once per media session
+        if (deck.endedEmittedForSession === deck.sessionId) return;
+        deck.endedEmittedForSession = deck.sessionId;
         this.clearOrbitRaf();
         this.setState('ended');
         if (this.onEndedCb) {
@@ -567,6 +619,9 @@ export class SpatialAudioEngine {
     const ctx = this.ensureContext();
     if (!ctx) return false;
 
+    // F06: Cancel any in-flight transition cleanly before loading a new track
+    this.cancelActiveTransition('replace');
+
     const standby = this.getStandbyDeck();
     if (standby.preloadedUrl === url) {
       const previous = this.getActiveDeck();
@@ -605,10 +660,77 @@ export class SpatialAudioEngine {
   }
 
   /**
-   * Pauses playback while keeping the active HTMLAudioElement, source URL,
-   * AudioContext graph, and exact playhead position completely intact.
+   * Pauses playback deterministically across single-deck and active crossfades.
+   * F06: When a fade is committed, cancels gain ramps & outgoing timer, pauses
+   * both elements, retires the outgoing deck, and normalizes the retained deck
+   * gain to 1.0 while paused. Before commit, cancels incoming prep and retains A.
    */
   public pause(): void {
+    const transition = this.activeTransition;
+    const now = this.ctx?.currentTime ?? 0;
+
+    if (transition) {
+      if (transition.prepareTimer !== null) {
+        window.clearTimeout(transition.prepareTimer);
+        transition.prepareTimer = null;
+      }
+      const outgoing = transition.outgoingDeckId === 'A' ? this.deckA : this.deckB;
+      const incoming = transition.incomingDeckId === 'A' ? this.deckA : this.deckB;
+      this.activeTransition = null;
+
+      // Cancel gain ramps and outgoing retirement timers on both decks
+      this.clearDeckTimers(outgoing);
+      this.clearDeckTimers(incoming);
+      if (outgoing.gainNode) {
+        outgoing.gainNode.gain.cancelScheduledValues(now);
+      }
+      if (incoming.gainNode) {
+        incoming.gainNode.gain.cancelScheduledValues(now);
+      }
+
+      if (transition.committed) {
+        // Retire outgoing deck and retain incoming deck paused at gain 1.0
+        outgoing.userPaused = true;
+        if (outgoing.audioEl && !outgoing.audioEl.paused) {
+          outgoing.audioEl.pause();
+        }
+        this.clearDeck(outgoing);
+        if (outgoing.gainNode) {
+          outgoing.gainNode.gain.setValueAtTime(1.0, now);
+        }
+
+        incoming.userPaused = true;
+        if (incoming.audioEl && !incoming.audioEl.paused) {
+          incoming.audioEl.pause();
+        }
+        if (incoming.gainNode) {
+          incoming.gainNode.gain.setValueAtTime(1.0, now);
+        }
+        this.activeDeckId = incoming.id;
+      } else {
+        // Pre-commit: abort incoming B, keep outgoing A paused at gain 1.0
+        this.clearDeck(incoming);
+        if (incoming.gainNode) {
+          incoming.gainNode.gain.setValueAtTime(1.0, now);
+        }
+        outgoing.userPaused = true;
+        if (outgoing.audioEl && !outgoing.audioEl.paused) {
+          outgoing.audioEl.pause();
+        }
+        if (outgoing.gainNode) {
+          outgoing.gainNode.gain.setValueAtTime(1.0, now);
+        }
+        this.activeDeckId = outgoing.id;
+      }
+
+      this.setState('paused');
+      this.clearOrbitRaf();
+      if (this.panner && this.ctx) {
+        this.panner.pan.setTargetAtTime(0, this.ctx.currentTime, 0.12);
+      }
+      return;
+    }
+
     const deck = this.getActiveDeck();
     deck.userPaused = true;
     if (deck.audioEl && !deck.audioEl.paused) {
@@ -718,60 +840,206 @@ export class SpatialAudioEngine {
     standby.preloadedTrack = track;
   }
 
-  public crossfadeTo(nextTrack: Track, crossfadeSec = 3.0): boolean {
+  private cancelActiveTransition(reason: 'replace' | 'stop' | 'error'): void {
+    const transition = this.activeTransition;
+    if (!transition) return;
+    this.activeTransition = null;
+    if (transition.prepareTimer !== null) {
+      window.clearTimeout(transition.prepareTimer);
+      transition.prepareTimer = null;
+    }
+    const outgoing = transition.outgoingDeckId === 'A' ? this.deckA : this.deckB;
+    const incoming = transition.incomingDeckId === 'A' ? this.deckA : this.deckB;
+    const now = this.ctx?.currentTime ?? 0;
+
+    this.clearDeckTimers(outgoing);
+    this.clearDeckTimers(incoming);
+    if (outgoing.gainNode) {
+      outgoing.gainNode.gain.cancelScheduledValues(now);
+      outgoing.gainNode.gain.setValueAtTime(1.0, now);
+    }
+    if (incoming.gainNode) {
+      incoming.gainNode.gain.cancelScheduledValues(now);
+      incoming.gainNode.gain.setValueAtTime(1.0, now);
+    }
+
+    if (reason === 'error' && !transition.committed) {
+      // Preserve outgoing A untouched; retire only failed incoming B
+      this.clearDeck(incoming);
+      this.activeDeckId = outgoing.id;
+    }
+  }
+
+  /**
+   * F22 & F24: Prepare-before-commit dual-deck crossfade.
+   * Keeps outgoing deck A authoritative and audible at gain 1.0 until incoming
+   * deck B's play() actually succeeds. If B rejects, errors, times out, or is
+   * cancelled, A stays playing untouched at its current position.
+   */
+  public crossfadeTo(
+    nextTrack: Track,
+    crossfadeSec = 3.0,
+    callbacks?: CrossfadeCallbacks
+  ): boolean {
+    const outgoing = this.getActiveDeck();
     const url = nextTrack.audioUrl?.trim();
-    if (!url) return false;
+    if (!url || !canCrossfadeTracks(outgoing.track, nextTrack)) {
+      callbacks?.onFailed?.(nextTrack, 'Source is not eligible for Web Audio crossfade.');
+      return false;
+    }
     if (
       !url.startsWith('blob:') &&
       typeof navigator !== 'undefined' &&
       navigator.onLine === false
     ) {
+      callbacks?.onFailed?.(nextTrack, 'You appear to be offline.');
       return false;
     }
 
     const ctx = this.ensureContext();
-    if (!ctx) return false;
+    if (!ctx) {
+      callbacks?.onFailed?.(nextTrack, 'AudioContext unavailable.');
+      return false;
+    }
 
-    const outgoing = this.getActiveDeck();
+    this.cancelActiveTransition('replace');
+
     const incoming = this.getStandbyDeck();
-    const now = ctx.currentTime;
+    const preloadedMatches =
+      incoming.preloadedUrl === url && incoming.preloadedTrack?.id === nextTrack.id;
 
-    if (outgoing.fadeStopTimer !== null) {
-      window.clearTimeout(outgoing.fadeStopTimer);
-      outgoing.fadeStopTimer = null;
-    }
-    if (outgoing.gainNode) {
-      outgoing.gainNode.gain.cancelScheduledValues(now);
-      outgoing.gainNode.gain.setValueAtTime(
-        Math.max(0.0001, outgoing.gainNode.gain.value),
-        now
-      );
-      outgoing.gainNode.gain.linearRampToValueAtTime(0.0001, now + crossfadeSec);
-    }
-    const outgoingSession = outgoing.sessionId;
-    outgoing.fadeStopTimer = window.setTimeout(() => {
-      if (outgoing.sessionId === outgoingSession) {
-        this.clearDeck(outgoing);
-      }
-    }, crossfadeSec * 1000 + 80);
-
-    this.activeDeckId = incoming.id;
-    const preloadedMatches = incoming.preloadedUrl === url;
     if (!preloadedMatches) {
       this.clearDeck(incoming);
     } else {
       this.clearDeckTimers(incoming);
     }
 
-    if (incoming.gainNode) {
-      incoming.gainNode.gain.cancelScheduledValues(now);
-      incoming.gainNode.gain.setValueAtTime(0.0001, now);
-      incoming.gainNode.gain.linearRampToValueAtTime(1.0, now + crossfadeSec);
-    }
-
+    const audio = this.ensureDeckAudioElement(ctx, incoming);
+    incoming.track = nextTrack;
+    incoming.sessionId += 1;
+    const incomingSessionId = incoming.sessionId;
+    const outgoingSessionId = outgoing.sessionId;
+    incoming.currentMediaUrl = url;
+    incoming.preloadedUrl = null;
+    incoming.preloadedTrack = null;
     incoming.userPaused = false;
     incoming.pendingSeekSec = null;
-    this.assignAndPlayDeck(incoming, nextTrack, url, preloadedMatches, true);
+
+    if (!preloadedMatches || audio.src !== url) {
+      audio.preload = 'auto';
+      audio.crossOrigin = 'anonymous';
+      audio.src = url;
+      audio.currentTime = 0;
+    } else {
+      audio.preload = 'auto';
+    }
+
+    const prepNow = ctx.currentTime;
+    if (incoming.gainNode) {
+      incoming.gainNode.gain.cancelScheduledValues(prepNow);
+      incoming.gainNode.gain.setValueAtTime(0.0001, prepNow);
+    }
+
+    const transitionId = ++this.transitionSeq;
+    const transition: ActiveTransition = {
+      id: transitionId,
+      outgoingDeckId: outgoing.id,
+      incomingDeckId: incoming.id,
+      outgoingSessionId,
+      incomingSessionId,
+      committed: false,
+      prepareTimer: null,
+    };
+    this.activeTransition = transition;
+
+    const failTransition = (reason: string) => {
+      if (this.activeTransition?.id !== transitionId || transition.committed) {
+        return;
+      }
+      this.cancelActiveTransition('error');
+      callbacks?.onFailed?.(nextTrack, reason);
+    };
+
+    const commitTransition = () => {
+      if (this.activeTransition?.id !== transitionId || transition.committed) {
+        return;
+      }
+      if (
+        outgoing.sessionId !== outgoingSessionId ||
+        incoming.sessionId !== incomingSessionId ||
+        incoming.userPaused ||
+        outgoing.userPaused
+      ) {
+        failTransition('Transition cancelled before commit.');
+        return;
+      }
+
+      transition.committed = true;
+      if (transition.prepareTimer !== null) {
+        window.clearTimeout(transition.prepareTimer);
+        transition.prepareTimer = null;
+      }
+
+      const now = ctx.currentTime;
+      if (outgoing.gainNode) {
+        outgoing.gainNode.gain.cancelScheduledValues(now);
+        outgoing.gainNode.gain.setValueAtTime(
+          Math.max(0.0001, outgoing.gainNode.gain.value),
+          now
+        );
+        outgoing.gainNode.gain.linearRampToValueAtTime(0.0001, now + crossfadeSec);
+      }
+      if (incoming.gainNode) {
+        incoming.gainNode.gain.cancelScheduledValues(now);
+        incoming.gainNode.gain.setValueAtTime(0.0001, now);
+        incoming.gainNode.gain.linearRampToValueAtTime(1.0, now + crossfadeSec);
+      }
+
+      this.activeDeckId = incoming.id;
+      this.updateBufferedMetrics(incoming);
+      this.setState('playing');
+      callbacks?.onCommitted?.(nextTrack);
+
+      outgoing.fadeStopTimer = window.setTimeout(() => {
+        if (outgoing.sessionId === outgoingSessionId) {
+          this.clearDeck(outgoing);
+          if (outgoing.gainNode && this.ctx) {
+            outgoing.gainNode.gain.cancelScheduledValues(this.ctx.currentTime);
+            outgoing.gainNode.gain.setValueAtTime(1.0, this.ctx.currentTime);
+          }
+        }
+        if (this.activeTransition?.id === transitionId) {
+          this.activeTransition = null;
+        }
+      }, crossfadeSec * 1000 + 80);
+    };
+
+    transition.prepareTimer = window.setTimeout(() => {
+      failTransition('Incoming crossfade track timed out before starting.');
+    }, CROSSFADE_PREPARE_TIMEOUT_MS);
+
+    let playPromise: Promise<void> | undefined;
+    try {
+      playPromise = audio.play();
+    } catch (err) {
+      failTransition(
+        err instanceof Error ? err.message : 'Unable to start incoming track.'
+      );
+      return false;
+    }
+
+    if (playPromise && typeof playPromise.then === 'function') {
+      playPromise.then(
+        () => commitTransition(),
+        (err: unknown) => {
+          const msg =
+            err instanceof Error ? err.message : 'Incoming track playback rejected.';
+          failTransition(msg);
+        }
+      );
+    } else {
+      commitTransition();
+    }
     return true;
   }
 
@@ -830,6 +1098,7 @@ export class SpatialAudioEngine {
   }
 
   public stop(): void {
+    this.cancelActiveTransition('stop');
     this.clearDeck(this.deckA);
     this.clearDeck(this.deckB);
     this.clearOrbitRaf();
@@ -946,12 +1215,16 @@ export class SpatialAudioEngine {
     return Boolean(deck.audioEl && deck.currentMediaUrl && deck.track?.id === trackId);
   }
 
-  public getPlaybackTimeSec(): number | null {
+  public getPlaybackTimeSec(expectedTrackId?: string): number | null {
     const deck = this.getActiveDeck();
+    if (expectedTrackId && deck.track?.id !== expectedTrackId) {
+      return null;
+    }
     if (
       deck.audioEl &&
       deck.currentMediaUrl &&
-      Number.isFinite(deck.audioEl.currentTime)
+      Number.isFinite(deck.audioEl.currentTime) &&
+      deck.audioEl.currentTime >= 0
     ) {
       return deck.audioEl.currentTime;
     }
@@ -1020,8 +1293,8 @@ export class SpatialAudioEngine {
     let bassSum = 0;
     let bassPeak = 0;
     let bassCount = 0;
-    const bassEnd = Math.min(len - 1, this.bassEndBin);
-    for (let i = 0; i <= bassEnd; i++) {
+    const bassEnd = Math.min(len, this.bassEndBin);
+    for (let i = this.bassStartBin; i < bassEnd; i++) {
       const val = data[i] / 255;
       bassSum += val;
       if (val > bassPeak) bassPeak = val;
@@ -1033,8 +1306,8 @@ export class SpatialAudioEngine {
     let midSum = 0;
     let midPeak = 0;
     let midCount = 0;
-    const midEnd = Math.min(len - 1, this.midEndBin);
-    for (let i = this.midStartBin; i <= midEnd; i++) {
+    const midEnd = Math.min(len, this.midEndBin);
+    for (let i = this.midStartBin; i < midEnd; i++) {
       const val = data[i] / 255;
       midSum += val;
       if (val > midPeak) midPeak = val;
@@ -1046,8 +1319,8 @@ export class SpatialAudioEngine {
     let trebleSum = 0;
     let treblePeak = 0;
     let trebleCount = 0;
-    const trebleEnd = Math.min(len - 1, this.trebleEndBin);
-    for (let i = this.trebleStartBin; i <= trebleEnd; i++) {
+    const trebleEnd = Math.min(len, this.trebleEndBin);
+    for (let i = this.trebleStartBin; i < trebleEnd; i++) {
       const val = data[i] / 255;
       trebleSum += val;
       if (val > treblePeak) treblePeak = val;

@@ -245,6 +245,7 @@ export function LyricsView({
 
         <KaraokeLyricsList
           trackId={track.id}
+          trackProvider={track.provider}
           lyrics={track.lyrics}
           lyricsSource={track.lyricsSource}
           lyricsStatus={track.lyricsStatus}

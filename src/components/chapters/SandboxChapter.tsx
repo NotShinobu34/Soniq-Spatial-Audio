@@ -14,6 +14,7 @@ import {
 import { motion } from 'motion/react';
 import { MOOD_PROMPTS } from '../../data/tracks';
 import { audioEngine } from '../../lib/audioEngine';
+import { getActivePlaybackTimeSec } from '../../lib/playbackClock';
 import type { MoodPromptId, Track, TrackId } from '../../types/soniq';
 import { MaskedReveal } from '../ui/MaskedReveal';
 import { SpotlightCard } from '../ui/SpotlightCard';
@@ -178,7 +179,7 @@ export function SandboxChapter({
 
     let rafId = 0;
     const tick = () => {
-      const t = audioEngine.getPlaybackTimeSec() ?? playbackTimeRef.current;
+      const t = getActivePlaybackTimeSec(activeTrack, playbackTimeRef.current);
       syncDom(t);
       rafId = window.requestAnimationFrame(tick);
     };
